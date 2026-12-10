@@ -22,12 +22,15 @@ microSD cards, and USB SSD/HDD enclosures, on Linux, Windows and macOS.
 | Batch | `batch <op>`: probe / verify / scan / bench / wipe / format / flash across many drives in parallel, `--all` + `--exclude`, one confirmation, summary table |
 | Reports | `report`: self-contained HTML (light/dark), drive identity, verdict at a glance, speed charts, surface map, endurance table |
 | Probe refinement | binary search past the grid step pins a non-wrapping fake's real capacity to one block |
+| GUI (Linux) | `udt-gui` (egui): drive cards with link speed / flags / findings, one-click "Is this drive real?" verdict, all operations with forms and type-the-name confirmation, live progress + MB/s graph, surface-map grid, result views, history; privileged steps run the CLI via pkexec with `--progress-json`, cancel via stdin |
 
 ## Next
 
-1. **GUI** (`udt-gui`, egui): drive cards, live speed graphs, surface map,
-   one-click "Is this drive real?" flow. Privileged helper via polkit
-   (Linux), UAC-elevated service (Windows), SMJobBless/authorization (macOS).
+1. **GUI, remaining** (`udt-gui` basics are done, see above): a dedicated polkit
+   action/policy file (so the auth prompt names udt instead of a generic pkexec
+   message), one auth per session instead of per operation, backups written as the
+   user rather than root, `recover` and `hash`/`inspect` screens, report export;
+   UAC-elevated helper (Windows), SMJobBless/authorization (macOS).
 2. **Windows backend**: `\\.\PhysicalDriveN`, `IOCTL_STORAGE_QUERY_PROPERTY`,
    SetupAPI for USB topology, `FSCTL_LOCK_VOLUME`/dismount, FILE_FLAG_NO_BUFFERING.
 3. **macOS backend**: IOKit enumeration, `/dev/rdiskN`, F_NOCACHE, diskutil unmount.
@@ -35,10 +38,10 @@ microSD cards, and USB SSD/HDD enclosures, on Linux, Windows and macOS.
    split `install.wim`, or NTFS + UEFI:NTFS), plus multi-boot (Ventoy-style).
 5. **SMART** over SAT/JMicron/ASMedia/Realtek bridges for USB SSD/HDD enclosures;
    NVMe health over USB bridges where exposed.
-8. **Encryption, portable**: VeraCrypt-compatible containers and BitLocker To Go
+6. **Encryption, portable**: VeraCrypt-compatible containers and BitLocker To Go
    so encrypted sticks open on any OS.
-9. **Native exFAT** formatter (no external tool dependency).
-10. **File recovery**: signature carving (photo/video) from damaged cards.
-11. **Reports**: PDF export and a shareable result card (HTML done).
-12. **Fake-drive database**: opt-in anonymous submission of VID/PID + claimed vs
+7. **Native exFAT** formatter (no external tool dependency).
+8. **File recovery**: signature carving (photo/video) from damaged cards.
+9. **Reports**: PDF export and a shareable result card (HTML done).
+10. **Fake-drive database**: opt-in anonymous submission of VID/PID + claimed vs
     real capacity to flag known counterfeit models instantly.

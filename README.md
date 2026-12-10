@@ -37,4 +37,27 @@ Under sudo/pkexec, history and reports go to the invoking user's home.
 Build: `cargo build --release` → `target/release/udt`. Raw device access needs root
 (or membership in the `disk` group).
 
+## GUI
+
+`udt-gui` (egui) is a desktop front-end: drive cards with USB link speed and
+red flags, a one-click **"Is this drive real?"** probe with a big verdict,
+benchmark / verify / surface scan (with the surface map) / format / encrypt /
+flash / backup / wipe, live MB/s graphs, and per-drive history.
+
+```
+cargo build -p udt -p udt-gui     # keep udt next to udt-gui (or put it on PATH)
+./target/debug/udt-gui
+```
+
+The GUI runs unprivileged: discovery reads sysfs directly, and each operation runs
+`udt … --json --progress-json` as a child, through `pkexec` when the device isn't
+accessible to you (needs a polkit agent; not needed for image files or the `disk`
+group). Destructive actions need the device name typed in, as on the CLI, and are
+disabled for system disks. "Open image file…" lets you try everything on a plain file
+(`truncate -s 1G test.img`).
+
+`--progress-json` is a global CLI flag for front-ends: progress goes to stderr as JSON
+lines `{"phase":…,"total":…,"pos":…,"note":…}`, and a `cancel` line on stdin stops the
+operation gracefully (same as Ctrl-C).
+
 See [ROADMAP.md](ROADMAP.md) for what's next (GUI, Windows/macOS, Windows-USB mode, SMART, …).
