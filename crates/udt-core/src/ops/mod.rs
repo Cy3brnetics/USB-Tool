@@ -4,6 +4,7 @@
 pub mod bench;
 pub mod capacity;
 pub mod endurance;
+pub mod exfat;
 pub mod format;
 pub mod hash;
 pub mod image;

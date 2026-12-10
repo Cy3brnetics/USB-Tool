@@ -12,7 +12,7 @@ microSD cards, and USB SSD/HDD enclosures, on Linux, Windows and macOS.
 | Fake capacity | `probe`: seconds-to-minutes sampled test that adapts to drive speed, non-destructive (backup + diff restore + crash recovery file), detects address wrap and dropped writes. `verify`: full sector-by-sector write/read with self-addressed pattern classifying good / aliased / blank / stale / corrupt / read error; filesystem mode keeps your data |
 | Benchmark | O_DIRECT sequential (start/mid/end), random 4K at QD1/4/32 with latency percentiles, sustained write with SLC-cache-cliff detection, SD class rating (Class 2–10, U1/U3, V6–V90, A1/A2), A–F grade, real-world time estimates |
 | Health | read-only surface scan with per-sector error pinpointing, slow-region detection, 1000-cell surface map |
-| Format | native MBR/GPT, native FAT16/FAT32 at any size, exFAT/NTFS/ext4/btrfs/f2fs/xfs via mkfs, SD-style 4 MiB alignment and auto filesystem choice |
+| Format | native MBR/GPT, native FAT16/FAT32 at any size, native exFAT, NTFS/ext4/btrfs/f2fs/xfs via mkfs, SD-style 4 MiB alignment and auto filesystem choice |
 | Encrypt | LUKS2 + any filesystem via cryptsetup |
 | Images | flash .img/.iso/.gz/.xz/.zst with streaming SHA-256 + read-back verify, hybrid-ISO and Windows-ISO detection, backup to sparse raw or zstd with .sha256 sidecar |
 | Wipe | zero, random, multi-pass, TRIM, secure discard, quick signature wipe, verify |
@@ -21,6 +21,7 @@ microSD cards, and USB SSD/HDD enclosures, on Linux, Windows and macOS.
 | Endurance | `endurance`: N full write+verify cycles, per-cycle speed, new-bad-sector tracking, wear verdict (stable / slowing / degrading / damaged / fake) |
 | Batch | `batch <op>`: probe / verify / scan / bench / wipe / format / flash across many drives in parallel, `--all` + `--exclude`, one confirmation, summary table |
 | Reports | `report`: self-contained HTML (light/dark), drive identity, verdict at a glance, speed charts, surface map, endurance table |
+| Native exFAT | spec-compliant formatter (boot region + checksums, aligned FAT/heap, compressed up-case table, MS default cluster sizes); passes fsck.exfat and mounts on the Linux kernel driver; no exfatprogs needed |
 | Probe refinement | binary search past the grid step pins a non-wrapping fake's real capacity to one block |
 | GUI (Linux) | `udt-gui` (egui): drive cards with link speed / flags / findings, one-click "Is this drive real?" verdict, all operations with forms and type-the-name confirmation, live progress + MB/s graph, surface-map grid, result views, history; privileged steps run the CLI via pkexec with `--progress-json`, cancel via stdin |
 
@@ -40,8 +41,7 @@ microSD cards, and USB SSD/HDD enclosures, on Linux, Windows and macOS.
    NVMe health over USB bridges where exposed.
 6. **Encryption, portable**: VeraCrypt-compatible containers and BitLocker To Go
    so encrypted sticks open on any OS.
-7. **Native exFAT** formatter (no external tool dependency).
-8. **File recovery**: signature carving (photo/video) from damaged cards.
-9. **Reports**: PDF export and a shareable result card (HTML done).
-10. **Fake-drive database**: opt-in anonymous submission of VID/PID + claimed vs
+7. **File recovery**: signature carving (photo/video) from damaged cards.
+8. **Reports**: PDF export and a shareable result card (HTML done).
+9. **Fake-drive database**: opt-in anonymous submission of VID/PID + claimed vs
     real capacity to flag known counterfeit models instantly.

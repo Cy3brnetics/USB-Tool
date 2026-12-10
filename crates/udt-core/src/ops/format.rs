@@ -61,7 +61,7 @@ impl Fs {
     pub fn label_max(self) -> usize {
         match self {
             Fs::Fat16 | Fs::Fat32 => 11,
-            Fs::Exfat => 15,
+            Fs::Exfat => 11,
             Fs::Ntfs => 32,
             Fs::Ext4 | Fs::F2fs => 16,
             Fs::Xfs => 12,
@@ -71,8 +71,7 @@ impl Fs {
     /// The external tool this filesystem needs, if any.
     pub fn tool(self) -> Option<&'static str> {
         match self {
-            Fs::Fat16 | Fs::Fat32 => None,
-            Fs::Exfat => Some("mkfs.exfat"),
+            Fs::Fat16 | Fs::Fat32 | Fs::Exfat => None,
             Fs::Ntfs => Some("mkfs.ntfs"),
             Fs::Ext4 => Some("mkfs.ext4"),
             Fs::Btrfs => Some("mkfs.btrfs"),
@@ -476,6 +475,7 @@ fn wait_for_node(p: &str) -> Result<String> {
 fn mkfs(node: &Path, off: u64, len: u64, o: &FormatOptions, ss: u64) -> Result<()> {
     match o.fs {
         Fs::Fat16 | Fs::Fat32 => fat_native(node, off, len, o, ss),
+        Fs::Exfat => exfat_native(node, off, len, o, ss),
         fs => {
             if off != 0 {
                 return Err(Error::Unsupported(
@@ -486,12 +486,6 @@ fn mkfs(node: &Path, off: u64, len: u64, o: &FormatOptions, ss: u64) -> Result<(
             let cl = o.cluster.map(|c| c.to_string());
             let mut a: Vec<&str> = vec![];
             match fs {
-                Fs::Exfat => {
-                    a.extend(["-L", &o.label]);
-                    if let Some(c) = &cl {
-                        a.extend(["-c", c]);
-                    }
-                }
                 Fs::Ntfs => {
                     a.extend(["-f", "-F", "-L", &o.label]);
                     if let Some(c) = &cl {
@@ -503,7 +497,7 @@ fn mkfs(node: &Path, off: u64, len: u64, o: &FormatOptions, ss: u64) -> Result<(
                 Fs::Btrfs => a.extend(["-f", "-L", &o.label]),
                 Fs::F2fs => a.extend(["-f", "-l", &o.label]),
                 Fs::Xfs => a.extend(["-f", "-L", &o.label]),
-                Fs::Fat16 | Fs::Fat32 => unreachable!(),
+                Fs::Fat16 | Fs::Fat32 | Fs::Exfat => unreachable!(),
             }
             a.push(&n);
             cmd(fs.tool().unwrap(), &a)
@@ -562,6 +556,26 @@ impl Seek for Slice {
         self.pos = new as u64;
         Ok(self.pos)
     }
+}
+
+fn exfat_native(node: &Path, off: u64, len: u64, o: &FormatOptions, ss: u64) -> Result<()> {
+    let f = raw_open(node)?;
+    let mut s = std::io::BufWriter::with_capacity(
+        1 << 20,
+        Slice {
+            f,
+            start: off,
+            len,
+            pos: 0,
+        },
+    );
+    super::exfat::format(&mut s, len, ss as u32, o.cluster, &o.label, off / ss)?;
+    let f = s
+        .into_inner()
+        .map_err(|e| Error::io(node.display().to_string(), e.into_error()))?
+        .f;
+    f.sync_all()
+        .map_err(|e| Error::io(node.display().to_string(), e))
 }
 
 fn fat_native(node: &Path, off: u64, len: u64, o: &FormatOptions, ss: u64) -> Result<()> {
@@ -747,6 +761,41 @@ mod tests {
         let backup = &data[data.len() - 512..];
         assert_eq!(&backup[..8], b"EFI PART");
         mounted_fat_roundtrip(&p, r.start, r.size);
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn mbr_exfat_partition_passes_fsck() {
+        let (p, d) = img("exfat", 700 * MIB);
+        let t = Target::open(&p, Access::Write).unwrap();
+        let o = FormatOptions {
+            fs: Fs::Exfat,
+            table: Table::Mbr,
+            label: "CAMERA".into(),
+            cluster: None,
+            align: 4 * MIB,
+        };
+        let r = format(&t, &d, &o, &Ctx::new(&Silent, Cancel::new())).unwrap();
+        drop(t);
+        let data = std::fs::read(&p).unwrap();
+        assert_eq!(data[446 + 4], 0x07);
+        let part = &data[r.start as usize..(r.start + r.size) as usize];
+        assert_eq!(&part[3..11], b"EXFAT   ");
+        let q = p.with_extension("part");
+        std::fs::write(&q, part).unwrap();
+        if let Ok(out) = std::process::Command::new("fsck.exfat")
+            .arg("-n")
+            .arg(&q)
+            .output()
+        {
+            assert!(
+                out.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        std::fs::remove_file(q).unwrap();
         std::fs::remove_file(p).unwrap();
     }
 
