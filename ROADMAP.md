@@ -26,11 +26,19 @@ microSD cards, and USB SSD/HDD enclosures, on Linux, Windows and macOS.
 
 ## Next
 
-1. **GUI, remaining** (`udt-gui` basics are done, see above): a dedicated polkit
-   action/policy file (so the auth prompt names udt instead of a generic pkexec
-   message), one auth per session instead of per operation, backups written as the
-   user rather than root, `recover` and `hash`/`inspect` screens, report export;
-   UAC-elevated helper (Windows), SMJobBless/authorization (macOS).
+1. **GUI, remaining** (`udt-gui` basics are done, see above). Done since: polkit
+   action `org.udt.run` (`packaging/linux/org.udt.policy`, auth_admin_keep, so
+   one prompt covers a few minutes of work) plus a `.desktop` entry; the GUI
+   prefers `/usr/bin/udt` and always passes pkexec that exact path; backups,
+   `.sha256` sidecars, kept verify files and probe recovery files are chowned to
+   the invoking user; recover, hash, endurance (per-cycle table + chart) screens,
+   in-process image inspector and HTML report export (with xdg-open); points/s
+   and IOPS readouts for probe and random-I/O phases. Still open: authorization
+   that survives longer than polkit's keep window (a long-lived privileged helper
+   over D-Bus instead of one pkexec per operation), remembering GUI settings
+   between runs, a live per-cycle endurance table (currently the cycle lines
+   stream into Messages and the table appears at the end); UAC-elevated helper
+   (Windows), SMJobBless/authorization (macOS).
 2. **Windows backend**: `\\.\PhysicalDriveN`, `IOCTL_STORAGE_QUERY_PROPERTY`,
    SetupAPI for USB topology, `FSCTL_LOCK_VOLUME`/dismount, FILE_FLAG_NO_BUFFERING.
 3. **macOS backend**: IOKit enumeration, `/dev/rdiskN`, F_NOCACHE, diskutil unmount.

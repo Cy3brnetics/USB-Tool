@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=udt — USB Drive Tester
+GenericName=USB / SD Drive Tester
+Comment=Check USB sticks and SD cards for fake capacity; benchmark, format, flash, back up and wipe them
+Exec=udt-gui
+Icon=udt-gui
+Terminal=false
+Categories=System;Filesystem;
+Keywords=usb;sd;flash;fake;capacity;benchmark;format;wipe;iso;
+StartupWMClass=udt-gui

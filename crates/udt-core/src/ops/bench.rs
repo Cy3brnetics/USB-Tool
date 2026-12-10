@@ -398,7 +398,7 @@ fn random_io(
             .copied()
             .unwrap_or(0)
     };
-    Ok(Iops {
+    let r = Iops {
         queue_depth: qd,
         block,
         iops: n / secs,
@@ -411,7 +411,14 @@ fn random_io(
         lat_p50_us: pct(0.5),
         lat_p99_us: pct(0.99),
         lat_max_us: lats.last().copied().unwrap_or(0),
-    })
+    };
+    // Front-ends can't derive IOPS from the progress stream (it counts
+    // milliseconds), so report the result as the phase ends.
+    ctx.progress.note(&format!(
+        "{name}: {:.0} IOPS, p50 {} µs, p99 {} µs",
+        r.iops, r.lat_p50_us, r.lat_p99_us
+    ));
+    Ok(r)
 }
 
 fn sustained(t: &dyn Blk, n: u64, ctx: &Ctx) -> Result<Sustained> {
