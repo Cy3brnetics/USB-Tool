@@ -191,7 +191,7 @@ pub fn format<W: Write + Seek>(
         let sec = &boot[(s * ss) as usize..((s + 1) * ss) as usize];
         cs = checksum(cs, sec, if s == 0 { &[106, 107, 112] } else { &[] });
     }
-    for chunk in boot[(11 * ss) as usize..].chunks_exact_mut(4) {
+    for chunk in boot[(11 * ss) as usize..].as_chunks_mut::<4>().0 {
         chunk.copy_from_slice(&cs.to_le_bytes());
     }
 
