@@ -1,3 +1,4 @@
+mod batch;
 mod ui;
 
 use std::path::{Path, PathBuf};
@@ -8,12 +9,12 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use udt_core::device::{self, Device, Transport, usb};
-use udt_core::history;
 use udt_core::io::{Access, Target};
-use udt_core::ops::{bench, capacity, format, hash, image, scan, wipe};
+use udt_core::ops::{bench, capacity, endurance, format, hash, image, scan, wipe};
 use udt_core::progress::{Cancel, Ctx};
 use udt_core::safety::{self, Policy};
 use udt_core::units::{self, parse_size};
+use udt_core::{history, report};
 
 use ui::*;
 
@@ -171,6 +172,32 @@ enum Cmd {
         device: String,
         #[command(flatten)]
         danger: Danger,
+    },
+    /// Endurance / burn-in: repeated full write+verify cycles tracking wear (DESTRUCTIVE).
+    #[command(alias = "burnin")]
+    Endurance {
+        device: String,
+        /// Number of full write+verify cycles.
+        #[arg(long, short = 'n', default_value_t = 3)]
+        cycles: u32,
+        /// Stop at the first cycle that finds bad sectors.
+        #[arg(long)]
+        stop_on_error: bool,
+        #[command(flatten)]
+        danger: Danger,
+    },
+    /// Run one operation on many drives in parallel (e.g. `udt batch probe --all`).
+    Batch {
+        #[command(subcommand)]
+        op: batch::BatchOp,
+    },
+    /// Write a standalone HTML report of a drive's identity and recorded results.
+    Report {
+        /// Drive (connected: name/path/serial; or a fingerprint/serial from history). Omit for all drives.
+        device: Option<String>,
+        /// Output file (default: udt-report-<drive>-<date>.html).
+        #[arg(long, short)]
+        output: Option<PathBuf>,
     },
 }
 
@@ -622,8 +649,8 @@ fn run(cli: &Cli, ctx: &Ctx) -> Result<ExitCode> {
                 }
                 for e in h {
                     println!(
-                        "{}  {}  {:<8} {:<30} {}",
-                        dim(&e.time.to_string()),
+                        "{}  {}  {:<9} {:<30} {}",
+                        dim(&report::date(e.time)),
                         e.fingerprint,
                         e.op,
                         e.name,
@@ -647,6 +674,116 @@ fn run(cli: &Cli, ctx: &Ctx) -> Result<ExitCode> {
             println!(
                 "{} recovery complete — {n} block(s) needed rewriting",
                 ok("✔")
+            );
+        }
+        Cmd::Endurance {
+            device,
+            cycles,
+            stop_on_error,
+            danger,
+        } => {
+            let (d, t) = prepare_write(
+                device,
+                &format!("{cycles} full write+verify cycle(s)"),
+                danger,
+                true,
+            )?;
+            let opts = endurance::EnduranceOptions {
+                cycles: *cycles,
+                stop_on_error: *stop_on_error,
+            };
+            let r = endurance::endurance(&t, &opts, ctx, |c| {
+                if !json {
+                    ctx.progress.note(&format!(
+                        "cycle {}: write {} (min {}), read {}, {} bad ({} new) in {}",
+                        c.n,
+                        units::rate(c.write_bps),
+                        units::rate(c.write_min_bps),
+                        units::rate(c.read_bps),
+                        units::bytes(c.bad_bytes),
+                        units::bytes(c.new_bad_bytes),
+                        duration(c.seconds)
+                    ));
+                }
+            })?;
+            let summary = endurance::summary(&r);
+            record(&d, "endurance", summary.clone(), &r);
+            emit(json, &r, |r| print_endurance(r, &summary));
+            if !matches!(r.wear, endurance::Wear::Stable | endurance::Wear::Slowing) {
+                return Ok(ExitCode::from(2));
+            }
+        }
+        Cmd::Batch { op } => {
+            if !batch::run(op, json, cli.quiet, &ctx.cancel)? {
+                return Ok(ExitCode::from(2));
+            }
+        }
+        Cmd::Report { device, output } => {
+            let (dev, entries) = match device.as_deref() {
+                None => (None, history::load(None)),
+                Some(spec) => match device::resolve(spec) {
+                    Ok(d) => {
+                        let e = history::load(Some(&d.fingerprint));
+                        (Some(d), e)
+                    }
+                    // Not connected: match history by fingerprint, serial or name.
+                    Err(_) => {
+                        let e: Vec<_> = history::load(None)
+                            .into_iter()
+                            .filter(|e| {
+                                e.fingerprint == spec
+                                    || e.device == spec
+                                    || e.name.contains(spec)
+                                    || e.report.pointer("/serial").and_then(|v| v.as_str())
+                                        == Some(spec)
+                            })
+                            .collect();
+                        if e.is_empty() {
+                            bail!("'{spec}' is not connected and has no recorded history");
+                        }
+                        (None, e)
+                    }
+                },
+            };
+            let html = report::html(dev.as_ref(), &entries);
+            let out = output.clone().unwrap_or_else(|| {
+                let who = dev
+                    .as_ref()
+                    .map(|d| d.display_name())
+                    .or_else(|| device.clone())
+                    .unwrap_or_else(|| "all".into());
+                let slug: String = who
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() {
+                            c.to_ascii_lowercase()
+                        } else {
+                            '-'
+                        }
+                    })
+                    .collect::<String>()
+                    .split('-')
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("-");
+                PathBuf::from(format!(
+                    "udt-report-{slug}-{}.html",
+                    &report::date(history::now())[..10]
+                ))
+            });
+            std::fs::write(&out, html).with_context(|| format!("writing {}", out.display()))?;
+            history::give_to_user(&out);
+            emit(
+                json,
+                &serde_json::json!({ "report": out, "entries": entries.len() }),
+                |_| {
+                    println!(
+                        "{} report written to {} ({} result(s))",
+                        ok("✔"),
+                        out.display(),
+                        entries.len()
+                    )
+                },
             );
         }
     }
@@ -1029,6 +1166,36 @@ fn print_verify(r: &capacity::VerifyReport, summary: &str) {
                 r.ranges.len() - 10
             ))
         );
+    }
+}
+
+fn print_endurance(r: &endurance::EnduranceReport, summary: &str) {
+    use endurance::Wear;
+    let line = match r.wear {
+        Wear::Stable => ok(summary),
+        Wear::Slowing => warn(summary),
+        _ => bad(summary),
+    };
+    println!("{line}");
+    kv("data written", units::bytes(r.bytes_written));
+    kv("time", duration(r.seconds));
+    println!(
+        "  {}",
+        dim("cycle      write (avg / min)        read        bad        new bad")
+    );
+    for c in &r.cycles {
+        println!(
+            "  {:>5}  {:>11} / {:<11} {:>11} {:>10} {:>10}",
+            c.n,
+            units::rate(c.write_bps),
+            units::rate(c.write_min_bps),
+            units::rate(c.read_bps),
+            units::bytes(c.bad_bytes),
+            units::bytes(c.new_bad_bytes)
+        );
+    }
+    if r.stopped_early {
+        println!("  {}", warn("stopped early"));
     }
 }
 

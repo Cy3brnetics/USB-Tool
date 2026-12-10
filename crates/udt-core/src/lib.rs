@@ -10,6 +10,7 @@ pub mod io;
 pub mod ops;
 pub mod pattern;
 pub mod progress;
+pub mod report;
 pub mod safety;
 pub mod units;
 

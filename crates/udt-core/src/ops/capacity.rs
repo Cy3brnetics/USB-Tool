@@ -193,6 +193,8 @@ pub struct ProbeReport {
     pub restore_failed: Vec<u64>,
     /// Measured latency of one scattered block write, in ms.
     pub write_latency_ms: f64,
+    /// Real capacity was narrowed by binary search past the grid resolution.
+    pub refined: bool,
     pub seconds: f64,
 }
 
@@ -350,6 +352,16 @@ pub fn probe(t: &dyn Blk, opts: &ProbeOptions, ctx: &Ctx) -> Result<ProbeReport>
             };
         }
     }
+    let mut refined = false;
+    if let (Verdict::Fake { real_capacity }, None, Some(fb)) = (&mut v, wraps_at, first_bad)
+        && fb > good_up_to
+    {
+        // Grid samples only bound the real capacity to one step; binary
+        // search the gap with self-restoring single-block probes.
+        let r = refine_boundary(t, block, good_up_to, fb, seed ^ 0x5eed, opts.preserve, ctx)?;
+        *real_capacity = r;
+        refined = true;
+    }
     Ok(ProbeReport {
         target: t.label(),
         claimed: t.size(),
@@ -367,8 +379,57 @@ pub fn probe(t: &dyn Blk, opts: &ProbeOptions, ctx: &Ctx) -> Result<ProbeReport>
         preserved: opts.preserve,
         restore_failed,
         write_latency_ms: write_lat * 1000.0,
+        refined,
         seconds: started.elapsed().as_secs_f64(),
     })
+}
+
+/// Binary search for the end of real storage between `good` (known-good end)
+/// and `bad` (known-bad offset). Each step backs up one block, writes a
+/// pattern, reads it back, then puts the original back.
+fn refine_boundary(
+    t: &dyn Blk,
+    block: u64,
+    good: u64,
+    bad: u64,
+    seed: u64,
+    preserve: bool,
+    ctx: &Ctx,
+) -> Result<u64> {
+    let mut lo = good.next_multiple_of(block);
+    let mut hi = bad / block * block;
+    let steps = ((hi.saturating_sub(lo) / block).max(1)).ilog2() as u64 + 1;
+    ctx.progress.phase("Refining capacity boundary", steps);
+    let mut orig = AlignedBuf::new(block as usize);
+    let mut buf = AlignedBuf::new(block as usize);
+    let b = block as usize;
+    let mut n = 0;
+    while hi > lo {
+        ctx.cancel.check()?;
+        let mid = lo + (hi - lo) / block / 2 * block;
+        if preserve {
+            t.read_at(&mut orig[..b], mid)?;
+        }
+        pattern::fill(&mut buf[..b], seed, mid);
+        let _ = t.try_write_at(&buf[..b], mid);
+        t.sync()?;
+        let ok = t.try_read_at(&mut buf[..b], mid).is_ok()
+            && pattern::classify(&buf[..UNIT], seed, mid) == UnitState::Ok
+            && pattern::classify(&buf[b - UNIT..b], seed, mid + block - UNIT as u64)
+                == UnitState::Ok;
+        if preserve {
+            t.write_at(&orig[..b], mid)?;
+            t.sync()?;
+        }
+        if ok {
+            lo = mid + block;
+        } else {
+            hi = mid;
+        }
+        n += 1;
+        ctx.progress.position(n.min(steps));
+    }
+    Ok(lo)
 }
 
 const RECOVERY_MAGIC: &[u8; 8] = b"UDTRCVR1";
@@ -380,7 +441,7 @@ fn write_recovery(
     pts: &[u64],
     data: &[Vec<u8>],
 ) -> Result<PathBuf> {
-    fs::create_dir_all(dir).map_err(|e| Error::io(dir.display().to_string(), e))?;
+    crate::history::ensure_dir(dir)?;
     let name = t.label().replace('/', "_");
     let path = dir.join(format!("probe-backup{name}-{}.bin", std::process::id()));
     let io = |e| Error::io(path.display().to_string(), e);
@@ -871,7 +932,9 @@ mod tests {
 
     #[test]
     fn probe_catches_dropping_fake() {
-        let sim = SimDrive::new(1 << 30, 200 << 20, true);
+        // Real capacity deliberately off any grid / power-of-two boundary.
+        let real = (200 << 20) + (96 << 10);
+        let sim = SimDrive::new(1 << 30, real, true);
         let d = tmpdir("drop");
         let ctx = Ctx::new(&Silent, Cancel::new());
         let opts = ProbeOptions {
@@ -884,9 +947,10 @@ mod tests {
         let Verdict::Fake { real_capacity } = r.verdict else {
             panic!("{r:?}")
         };
+        assert!(r.refined);
         assert!(
-            real_capacity <= 200 << 20 && real_capacity >= 190 << 20,
-            "{real_capacity}"
+            real_capacity <= real && real_capacity + opts.block as u64 > real,
+            "{real_capacity} vs {real}"
         );
         fs::remove_dir_all(d).unwrap();
     }

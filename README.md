@@ -18,7 +18,11 @@ udt encrypt sde --fs exfat       # LUKS2 + filesystem
 udt flash distro.iso.xz sde      # write + verify (.img/.iso/.gz/.xz/.zst)
 udt backup sde stick.img.zst     # compressed image + sha256
 udt wipe sde --mode random --verify
+udt endurance sde -n 5           # burn-in: 5 full cycles, tracks speed + new bad sectors
+udt batch probe --all -x sdb     # every external drive at once (duplicator mode)
+udt batch flash os.img sdc sdd   # same image to many drives, each verified
 udt history sde                  # past results for this exact drive
+udt report sde                   # standalone HTML report with charts + surface map
 ```
 
 Drives can be addressed by name (`sde`), path, serial number or udt fingerprint.
@@ -26,7 +30,9 @@ Every command supports `--json`. Exit code 2 means "the drive is fake/failing/mi
 
 Safety: the OS disk is always refused, internal disks need `--allow-internal`,
 destructive commands require typing the device name, and an interrupted probe
-restores your data (or use `udt recover`).
+restores your data (or use `udt recover`). Batch runs list every drive and need
+you to type the drive count; `--exclude` keeps named drives out of `--all`.
+Under sudo/pkexec, history and reports go to the invoking user's home.
 
 Build: `cargo build --release` → `target/release/udt`. Raw device access needs root
 (or membership in the `disk` group).

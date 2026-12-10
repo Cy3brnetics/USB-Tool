@@ -17,7 +17,11 @@ microSD cards, and USB SSD/HDD enclosures, on Linux, Windows and macOS.
 | Images | flash .img/.iso/.gz/.xz/.zst with streaming SHA-256 + read-back verify, hybrid-ISO and Windows-ISO detection, backup to sparse raw or zstd with .sha256 sidecar |
 | Wipe | zero, random, multi-pass, TRIM, secure discard, quick signature wipe, verify |
 | Safety | OS disk always refused, internal disks need a flag, O_EXCL opens, type-the-name confirmation, serial/fingerprint addressing, Ctrl-C restores probe data |
-| History | JSON-lines log per drive fingerprint |
+| History | JSON-lines log per drive fingerprint (kept in the invoking user's home under sudo/pkexec) |
+| Endurance | `endurance`: N full write+verify cycles, per-cycle speed, new-bad-sector tracking, wear verdict (stable / slowing / degrading / damaged / fake) |
+| Batch | `batch <op>`: probe / verify / scan / bench / wipe / format / flash across many drives in parallel, `--all` + `--exclude`, one confirmation, summary table |
+| Reports | `report`: self-contained HTML (light/dark), drive identity, verdict at a glance, speed charts, surface map, endurance table |
+| Probe refinement | binary search past the grid step pins a non-wrapping fake's real capacity to one block |
 
 ## Next
 
@@ -31,13 +35,10 @@ microSD cards, and USB SSD/HDD enclosures, on Linux, Windows and macOS.
    split `install.wim`, or NTFS + UEFI:NTFS), plus multi-boot (Ventoy-style).
 5. **SMART** over SAT/JMicron/ASMedia/Realtek bridges for USB SSD/HDD enclosures;
    NVMe health over USB bridges where exposed.
-6. **Endurance / burn-in**: N full write cycles with degradation tracking.
-7. **Batch mode**: test/flash many drives at once (duplicator use).
 8. **Encryption, portable**: VeraCrypt-compatible containers and BitLocker To Go
    so encrypted sticks open on any OS.
 9. **Native exFAT** formatter (no external tool dependency).
 10. **File recovery**: signature carving (photo/video) from damaged cards.
-11. **Reports**: HTML/PDF report export with charts; shareable result card.
+11. **Reports**: PDF export and a shareable result card (HTML done).
 12. **Fake-drive database**: opt-in anonymous submission of VID/PID + claimed vs
     real capacity to flag known counterfeit models instantly.
-13. Probe refinement pass (binary search between last good and first bad sample).
