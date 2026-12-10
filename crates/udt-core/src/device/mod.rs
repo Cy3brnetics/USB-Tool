@@ -9,6 +9,7 @@ use crate::{Error, Result};
 #[cfg(target_os = "linux")]
 mod linux;
 pub mod sd;
+pub mod smart;
 pub mod usb;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

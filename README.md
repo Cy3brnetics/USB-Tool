@@ -13,6 +13,7 @@ udt verify sde                   # full write+verify of every sector (destructiv
 udt verify /run/media/me/STICK   # same, through the filesystem (keeps your files)
 udt bench sde                    # read benchmark; --write / --sustained for more
 udt scan sde                     # read-only surface scan + health map
+udt smart sdf                    # SMART health for USB SSD/HDD enclosures
 udt format sde --fs fat32        # FAT32 at any size, MBR/GPT, SD alignment
 udt encrypt sde --fs exfat       # LUKS2 + filesystem
 udt flash distro.iso.xz sde      # write + verify (.img/.iso/.gz/.xz/.zst)

@@ -19,6 +19,8 @@ pub enum Error {
     #[error("not supported on this platform yet: {0}")]
     Unsupported(&'static str),
     #[error("{0}")]
+    NoSmart(&'static str),
+    #[error("{0}")]
     Invalid(String),
 }
 

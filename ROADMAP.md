@@ -22,6 +22,7 @@ microSD cards, and USB SSD/HDD enclosures, on Linux, Windows and macOS.
 | Batch | `batch <op>`: probe / verify / scan / bench / wipe / format / flash across many drives in parallel, `--all` + `--exclude`, one confirmation, summary table |
 | Reports | `report`: self-contained HTML (light/dark), drive identity, verdict at a glance, speed charts, surface map, endurance table |
 | Native exFAT | spec-compliant formatter (boot region + checksums, aligned FAT/heap, compressed up-case table, MS default cluster sizes); passes fsck.exfat and mounts on the Linux kernel driver; no exfatprogs needed |
+| SMART | `smart`: ATA PASS-THROUGH (16, falling back to 12) over SG_IO for SAT bridges and SATA; identify, attributes + thresholds, overall status, decoded hours/temperature, health findings. Matches smartctl on test drives |
 | Probe refinement | binary search past the grid step pins a non-wrapping fake's real capacity to one block |
 | GUI (Linux) | `udt-gui` (egui): drive cards with link speed / flags / findings, one-click "Is this drive real?" verdict, all operations with forms and type-the-name confirmation, live progress + MB/s graph, surface-map grid, result views, history; privileged steps run the CLI via pkexec with `--progress-json`, cancel via stdin |
 
@@ -37,8 +38,8 @@ microSD cards, and USB SSD/HDD enclosures, on Linux, Windows and macOS.
 3. **macOS backend**: IOKit enumeration, `/dev/rdiskN`, F_NOCACHE, diskutil unmount.
 4. **Windows-USB mode**: build bootable Windows installers (GPT+FAT32 with
    split `install.wim`, or NTFS + UEFI:NTFS), plus multi-boot (Ventoy-style).
-5. **SMART** over SAT/JMicron/ASMedia/Realtek bridges for USB SSD/HDD enclosures;
-   NVMe health over USB bridges where exposed.
+5. **SMART, remaining**: vendor pass-through for bridges without SAT (old JMicron/
+   Prolific/Cypress), NVMe health log via RTL9210/JMS583/ASM2362 bridges, self-test start/poll.
 6. **Encryption, portable**: VeraCrypt-compatible containers and BitLocker To Go
    so encrypted sticks open on any OS.
 7. **File recovery**: signature carving (photo/video) from damaged cards.

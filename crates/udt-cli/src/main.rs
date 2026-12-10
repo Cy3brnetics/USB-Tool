@@ -202,6 +202,13 @@ enum Cmd {
         #[arg(long, short)]
         output: Option<PathBuf>,
     },
+    /// SMART health (USB SSD/HDD enclosures and SATA drives; read-only, needs root).
+    Smart {
+        device: String,
+        /// Show every attribute, not just the important ones.
+        #[arg(long, short)]
+        all: bool,
+    },
 }
 
 #[derive(Args, Clone)]
@@ -726,6 +733,26 @@ fn run(cli: &Cli, ctx: &Ctx) -> Result<ExitCode> {
                 return Ok(ExitCode::from(2));
             }
         }
+        Cmd::Smart { device, all } => {
+            let d = device::resolve(device)?;
+            if d.transport == Transport::File {
+                bail!("SMART needs a real drive, not an image file");
+            }
+            let r = device::smart::read(&d.path)?;
+            let failing =
+                r.passed == Some(false) || r.attributes.iter().any(|a| a.failing && a.prefail);
+            let summary = match r.passed {
+                Some(true) if !failing => "SMART passed".to_string(),
+                Some(false) => "SMART FAILING".to_string(),
+                _ if failing => "SMART attribute below threshold".to_string(),
+                _ => "SMART status unknown".to_string(),
+            };
+            record(&d, "smart", summary, &r);
+            emit(json, &r, |r| print_smart(r, *all));
+            if failing {
+                return Ok(ExitCode::from(2));
+            }
+        }
         Cmd::Report { device, output } => {
             let (dev, entries) = match device.as_deref() {
                 None => (None, history::load(None)),
@@ -1174,6 +1201,75 @@ fn print_verify(r: &capacity::VerifyReport, summary: &str) {
                 r.ranges.len() - 10
             ))
         );
+    }
+}
+
+fn print_smart(r: &device::smart::SmartReport, all: bool) {
+    println!("{}", head(&format!("SMART — {} ({})", r.model, r.device)));
+    kv("serial", &r.serial);
+    kv("firmware", &r.firmware);
+    kv("path", &r.transport);
+    kv(
+        "overall health",
+        match r.passed {
+            Some(true) => ok("PASSED"),
+            Some(false) => bad("FAILING"),
+            None => dim("unknown"),
+        },
+    );
+    if let Some(t) = r.temperature_c {
+        kv("temperature", format!("{t} °C"));
+    }
+    if let Some(h) = r.power_on_hours {
+        kv(
+            "power-on",
+            format!("{h} h ({:.1} years)", h as f64 / 8766.0),
+        );
+    }
+    if let Some(c) = r.power_cycles {
+        kv("power cycles", c);
+    }
+    for (k, v) in [
+        ("reallocated", r.reallocated_sectors),
+        ("pending", r.pending_sectors),
+        ("uncorrectable", r.uncorrectable_sectors),
+    ] {
+        if let Some(v) = v {
+            kv(
+                k,
+                if v > 0 {
+                    warn(&v.to_string())
+                } else {
+                    v.to_string()
+                },
+            );
+        }
+    }
+    const KEY: &[u8] = &[
+        1, 5, 9, 10, 12, 177, 184, 187, 188, 194, 196, 197, 198, 199, 202, 231, 233, 241,
+    ];
+    println!(
+        "  {}",
+        dim("  id name                        value worst thresh  raw")
+    );
+    for a in r
+        .attributes
+        .iter()
+        .filter(|a| all || KEY.contains(&a.id) || a.failing)
+    {
+        let line = format!(
+            "  {:>3} {:<27} {:>5} {:>5} {:>6}  {}",
+            a.id,
+            a.name,
+            a.current,
+            a.worst,
+            a.threshold.map_or("-".into(), |t| t.to_string()),
+            a.raw_display()
+        );
+        println!("{}", if a.failing { bad(&line) } else { line });
+    }
+    for f in &r.findings {
+        println!("  {} {}", severity(f.severity), f.message);
     }
 }
 
