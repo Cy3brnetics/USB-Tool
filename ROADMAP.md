@@ -18,12 +18,15 @@ microSD cards, and USB SSD/HDD enclosures, on Linux, Windows and macOS.
 | Wipe | zero, random, multi-pass, TRIM, secure discard, quick signature wipe, verify |
 | Safety | OS disk always refused, internal disks need a flag, O_EXCL opens, type-the-name confirmation, serial/fingerprint addressing, Ctrl-C restores probe data |
 | History | JSON-lines log per drive fingerprint |
+| GUI (Linux) | `udt-gui` (egui): drive cards with link speed / flags / findings, one-click "Is this drive real?" verdict, all operations with forms and type-the-name confirmation, live progress + MB/s graph, surface-map grid, result views, history; privileged steps run the CLI via pkexec with `--progress-json`, cancel via stdin |
 
 ## Next
 
-1. **GUI** (`udt-gui`, egui): drive cards, live speed graphs, surface map,
-   one-click "Is this drive real?" flow. Privileged helper via polkit
-   (Linux), UAC-elevated service (Windows), SMJobBless/authorization (macOS).
+1. **GUI, remaining** (`udt-gui` basics are done, see above): a dedicated polkit
+   action/policy file (so the auth prompt names udt instead of a generic pkexec
+   message), one auth per session instead of per operation, backups written as the
+   user rather than root, `recover` and `hash`/`inspect` screens, report export;
+   UAC-elevated helper (Windows), SMJobBless/authorization (macOS).
 2. **Windows backend**: `\\.\PhysicalDriveN`, `IOCTL_STORAGE_QUERY_PROPERTY`,
    SetupAPI for USB topology, `FSCTL_LOCK_VOLUME`/dismount, FILE_FLAG_NO_BUFFERING.
 3. **macOS backend**: IOKit enumeration, `/dev/rdiskN`, F_NOCACHE, diskutil unmount.

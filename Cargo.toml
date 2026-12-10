@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/udt-core", "crates/udt-cli"]
+members = ["crates/udt-core", "crates/udt-cli", "crates/udt-gui"]
 
 [workspace.package]
 version = "0.1.0"

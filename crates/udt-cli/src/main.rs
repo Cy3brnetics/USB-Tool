@@ -32,6 +32,9 @@ struct Cli {
     /// No progress bars.
     #[arg(long, short, global = true)]
     quiet: bool,
+    /// Progress as JSON lines on stderr (for front-ends); `cancel` on stdin stops gracefully.
+    #[arg(long, global = true)]
+    progress_json: bool,
 }
 
 #[derive(Args, Clone)]
@@ -210,7 +213,12 @@ fn main() -> ExitCode {
             }
         });
     }
-    let bars = Bars::new(cli.quiet || cli.json);
+    let bars = if cli.progress_json {
+        ui::cancel_on_stdin(cancel.clone());
+        Bars::json()
+    } else {
+        Bars::new(cli.quiet || cli.json)
+    };
     let ctx = Ctx::new(&bars, cancel);
     let r = run(&cli, &ctx);
     bars.finish();

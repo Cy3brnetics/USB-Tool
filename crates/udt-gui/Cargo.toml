@@ -1,0 +1,19 @@
+[package]
+name = "udt-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Desktop GUI for udt (USB / SD drive tester)"
+
+[[bin]]
+name = "udt-gui"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui_plot = "0.39.0"
+libc = "0.2.191"
+rfd = "0.18.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+udt-core = { version = "0.1.0", path = "../udt-core" }

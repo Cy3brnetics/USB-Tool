@@ -1,18 +1,42 @@
 //! Terminal presentation: progress bars, colours, tables, confirmations.
 
-use std::io::{IsTerminal, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use console::{Style, style};
 use indicatif::{ProgressBar, ProgressStyle};
 use udt_core::device::{Device, Severity};
-use udt_core::progress::Progress;
+use udt_core::progress::{Cancel, Progress};
 use udt_core::units;
 
 pub struct Bars {
     bar: Mutex<Option<ProgressBar>>,
     quiet: bool,
+    /// `--progress-json`: JSON lines on stderr instead of bars (for front-ends).
+    json: Option<Mutex<JsonState>>,
+}
+
+/// Current phase for `--progress-json`; every line carries the full state.
+struct JsonState {
+    phase: String,
+    total: u64,
+    pos: u64,
+    last: Instant,
+}
+
+impl JsonState {
+    fn emit(&self, note: Option<&str>) {
+        let line = serde_json::json!({
+            "phase": self.phase,
+            "total": self.total,
+            "pos": self.pos,
+            "note": note,
+        });
+        let mut e = std::io::stderr().lock();
+        let _ = writeln!(e, "{line}");
+        let _ = e.flush();
+    }
 }
 
 impl Bars {
@@ -20,6 +44,21 @@ impl Bars {
         Self {
             bar: Mutex::new(None),
             quiet: quiet || !std::io::stderr().is_terminal(),
+            json: None,
+        }
+    }
+    /// Machine-readable progress: one JSON object per line on stderr,
+    /// `{"phase":…,"total":…,"pos":…,"note":…}` (positions throttled to ~10/s).
+    pub fn json() -> Self {
+        Self {
+            bar: Mutex::new(None),
+            quiet: true,
+            json: Some(Mutex::new(JsonState {
+                phase: String::new(),
+                total: 0,
+                pos: 0,
+                last: Instant::now(),
+            })),
         }
     }
     pub fn finish(&self) {
@@ -29,8 +68,31 @@ impl Bars {
     }
 }
 
+/// With `--progress-json`, a front-end that cannot signal us (e.g. we run as
+/// root under pkexec) asks for a graceful stop by writing `cancel` to stdin.
+pub fn cancel_on_stdin(cancel: Cancel) {
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            match line {
+                Ok(l) if l.trim() == "cancel" => cancel.cancel(),
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    });
+}
+
 impl Progress for Bars {
     fn phase(&self, name: &str, total: u64) {
+        if let Some(j) = &self.json {
+            let mut j = j.lock().unwrap();
+            j.phase = name.to_string();
+            j.total = total;
+            j.pos = 0;
+            j.last = Instant::now();
+            j.emit(None);
+            return;
+        }
         let mut g = self.bar.lock().unwrap();
         if let Some(b) = g.take() {
             b.finish_and_clear();
@@ -61,11 +123,24 @@ impl Progress for Bars {
         *g = Some(b);
     }
     fn position(&self, done: u64) {
+        if let Some(j) = &self.json {
+            let mut j = j.lock().unwrap();
+            j.pos = done;
+            if j.last.elapsed() >= Duration::from_millis(100) || (j.total > 0 && done >= j.total) {
+                j.last = Instant::now();
+                j.emit(None);
+            }
+            return;
+        }
         if let Some(b) = self.bar.lock().unwrap().as_ref() {
             b.set_position(done);
         }
     }
     fn note(&self, msg: &str) {
+        if let Some(j) = &self.json {
+            j.lock().unwrap().emit(Some(msg));
+            return;
+        }
         match self.bar.lock().unwrap().as_ref() {
             Some(b) => b.println(format!("  {} {msg}", style("•").yellow())),
             None => eprintln!("  • {msg}"),
