@@ -1,0 +1,17 @@
+[package]
+name = "udt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+console = "0.16.8"
+ctrlc = "3.5.4"
+indicatif = "0.18.6"
+libc = "0.2.191"
+rpassword = "7.5.5"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+udt-core = { version = "0.1.0", path = "../udt-core" }
