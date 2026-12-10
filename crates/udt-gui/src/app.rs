@@ -1,7 +1,7 @@
 //! The udt desktop app: drive list, per-drive actions, live progress.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use udt_core::history;
 use udt_core::units;
 
 use crate::report::{self, BAD, GOOD, INFO, WARN, kv};
-use crate::runner::{self, Event, ProgressLine, Running};
+use crate::runner::{self, Event, ProgressLine, Running, Unit};
 
 // ───────────────────────────── operations ─────────────────────────────
 
@@ -28,9 +28,27 @@ pub enum Op {
     Flash,
     Backup,
     Wipe,
+    Hash,
+    Endurance,
+    Recover,
 }
 
 impl Op {
+    /// Order of the per-drive action buttons.
+    const ALL: [Op; 12] = [
+        Op::Probe,
+        Op::Verify,
+        Op::Bench,
+        Op::Scan,
+        Op::Endurance,
+        Op::Hash,
+        Op::Format,
+        Op::Encrypt,
+        Op::Flash,
+        Op::Backup,
+        Op::Wipe,
+        Op::Recover,
+    ];
     fn sub(self) -> &'static str {
         match self {
             Op::Probe => "probe",
@@ -42,6 +60,9 @@ impl Op {
             Op::Flash => "flash",
             Op::Backup => "backup",
             Op::Wipe => "wipe",
+            Op::Hash => "hash",
+            Op::Endurance => "endurance",
+            Op::Recover => "recover",
         }
     }
     fn label(self) -> &'static str {
@@ -55,11 +76,34 @@ impl Op {
             Op::Flash => "Flash image",
             Op::Backup => "Backup",
             Op::Wipe => "Wipe",
+            Op::Hash => "Hash",
+            Op::Endurance => "Endurance test",
+            Op::Recover => "Recover probe data",
+        }
+    }
+    fn hover(self) -> &'static str {
+        match self {
+            Op::Probe => "Fast fake-capacity check; sampled blocks are restored",
+            Op::Verify => "Write and read back every sector (or a mounted filesystem's free space)",
+            Op::Bench => "Sequential and random speed, SD class rating",
+            Op::Scan => "Read every sector: unreadable and slow regions",
+            Op::Format => "Partition and format",
+            Op::Encrypt => "LUKS2 + filesystem",
+            Op::Flash => "Write an image and verify it",
+            Op::Backup => "Image the whole drive to a file",
+            Op::Wipe => "Erase the drive",
+            Op::Hash => "SHA-256 of the drive (or its first N bytes)",
+            Op::Endurance => "Burn-in: repeated full write+verify cycles tracking wear",
+            Op::Recover => "Put back the blocks an interrupted probe saved",
         }
     }
     /// Opens the device for writing (refused on system / write-protected disks).
     fn writes(self) -> bool {
-        !matches!(self, Op::Scan | Op::Backup)
+        !matches!(self, Op::Scan | Op::Backup | Op::Hash)
+    }
+    /// Takes the CLI's shared danger flags (-y, --unmount, --allow-internal).
+    fn has_danger_flags(self) -> bool {
+        !matches!(self, Op::Scan | Op::Backup | Op::Hash)
     }
 }
 
@@ -100,11 +144,69 @@ struct Form {
     unmount: bool,
     allow_internal: bool,
     typed: String,
+    /// Hash: optional `--len` (e.g. "4G") and `--expect` (hex SHA-256).
+    hash_len: String,
+    hash_expect: String,
+    cycles: u32,
+    stop_on_error: bool,
+    /// Recover: the chosen probe recovery file, and the ones found in the state dir.
+    recovery: Option<PathBuf>,
+    recovery_files: Vec<PathBuf>,
+}
+
+/// Probe recovery files (`probe-backup*.bin`) in udt's state dir, newest first.
+/// The CLI writes them there (in the invoking user's home under pkexec).
+fn recovery_files() -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(history::state_dir()) else {
+        return vec![];
+    };
+    let mut v: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("probe-backup") && n.ends_with(".bin")
+        })
+        .map(|e| {
+            let t = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            (t, e.path())
+        })
+        .collect();
+    v.sort_by_key(|e| std::cmp::Reverse(e.0));
+    v.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Recovery files are named after the device path they were taken from
+/// (`probe-backup_dev_sde-<pid>.bin`).
+fn recovery_matches(file: &std::path::Path, dev: &Device) -> bool {
+    file.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .is_some_and(|n| n.starts_with(&format!("probe-backup{}-", dev.path.replace('/', "_"))))
+}
+
+fn valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 impl Form {
     fn new(op: Op, dev: Device) -> Self {
+        let recovery_files = if op == Op::Recover {
+            recovery_files()
+        } else {
+            vec![]
+        };
         Self {
+            hash_len: String::new(),
+            hash_expect: String::new(),
+            cycles: 3,
+            stop_on_error: false,
+            recovery: recovery_files
+                .iter()
+                .find(|p| recovery_matches(p, &dev))
+                .cloned(),
+            recovery_files,
             op,
             fs: if op == Op::Encrypt { "ext4" } else { "auto" }.into(),
             table: "auto".into(),
@@ -134,8 +236,30 @@ impl Form {
         match self.op {
             Op::Verify => self.verify_dir.is_none(),
             Op::Bench => self.bench_write || self.bench_sustained,
-            Op::Format | Op::Encrypt | Op::Flash | Op::Wipe => true,
-            Op::Probe | Op::Scan | Op::Backup => false,
+            // Recover writes saved blocks back: the CLI confirms it too.
+            Op::Format | Op::Encrypt | Op::Flash | Op::Wipe | Op::Endurance | Op::Recover => true,
+            Op::Probe | Op::Scan | Op::Backup | Op::Hash => false,
+        }
+    }
+
+    /// What the confirmation box warns about.
+    fn danger_text(&self) -> &'static str {
+        match self.op {
+            Op::Recover => {
+                "Writes the saved blocks back over the drive. Only use a recovery file taken from this drive."
+            }
+            Op::Endurance => {
+                "Every cycle overwrites the whole drive. All data on this device will be lost."
+            }
+            _ => "All data on this device will be lost.",
+        }
+    }
+
+    fn start_label(&self) -> String {
+        match self.op {
+            Op::Recover => "Restore blocks".into(),
+            Op::Endurance => "Erase and run endurance test".into(),
+            op => format!("Erase and {}", op.label().to_lowercase()),
         }
     }
 
@@ -180,6 +304,22 @@ impl Form {
             }
             Op::Format | Op::Encrypt if self.label.trim().is_empty() => {
                 return Some("Enter a volume label.".into());
+            }
+            Op::Hash
+                if !self.hash_len.trim().is_empty()
+                    && units::parse_size(self.hash_len.trim()).is_none() =>
+            {
+                return Some("Length: a size like 4G, 1500M or 123456789.".into());
+            }
+            Op::Hash
+                if !self.hash_expect.trim().is_empty()
+                    && !valid_sha256(self.hash_expect.trim()) =>
+            {
+                return Some("Expected hash: 64 hex digits.".into());
+            }
+            Op::Endurance if self.cycles == 0 => return Some("At least one cycle.".into()),
+            Op::Recover if self.recovery.is_none() => {
+                return Some("Choose a recovery file.".into());
             }
             _ => {}
         }
@@ -247,9 +387,35 @@ impl Form {
                     a.push("--verify".into());
                 }
             }
+            Op::Hash => {
+                a.push(dev);
+                let len = self.hash_len.trim();
+                if !len.is_empty() {
+                    a.extend(["--len".into(), len.into()]);
+                }
+                let expect = self.hash_expect.trim();
+                if !expect.is_empty() {
+                    a.extend(["--expect".into(), expect.to_ascii_lowercase()]);
+                }
+            }
+            Op::Endurance => {
+                a.extend([dev, "--cycles".into(), self.cycles.to_string()]);
+                if self.stop_on_error {
+                    a.push("--stop-on-error".into());
+                }
+            }
+            Op::Recover => {
+                a.push(
+                    self.recovery
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                );
+                a.push(dev);
+            }
         }
         // Commands with the shared danger flags (the GUI has already confirmed).
-        if !matches!(self.op, Op::Scan | Op::Backup) {
+        if self.op.has_danger_flags() {
             a.push("-y".into());
             if self.unmount {
                 a.push("--unmount".into());
@@ -282,38 +448,111 @@ struct Job {
     last_sample: Option<(Instant, u64)>,
     /// Live MB/s per phase: (phase, [seconds since start, MB/s]).
     series: Vec<(String, Vec<[f64; 2]>)>,
+    /// Live sampling rate of count-based phases (probe): points/s.
+    rates: Vec<(String, Vec<[f64; 2]>)>,
+    /// IOPS of finished random-I/O phases (from the CLI's notes).
+    iops: Vec<(String, f64)>,
+    /// "cycle 2/5" during an endurance run, to tell repeated phases apart.
+    cycle: Option<String>,
     log: Vec<String>,
     cancel_requested: bool,
     passfile: Option<PathBuf>,
     finished: bool,
 }
 
+/// Count-based phases shorter than this don't get a rate (format steps etc.).
+const MIN_RATE_TOTAL: u64 = 16;
+
 impl Job {
+    fn new(op: Op, title: String, dev: Device, run: Running, passfile: Option<PathBuf>) -> Self {
+        Self {
+            op,
+            title,
+            dev,
+            run,
+            started: Instant::now(),
+            cur: None,
+            last_sample: None,
+            series: Vec::new(),
+            rates: Vec::new(),
+            iops: Vec::new(),
+            cycle: None,
+            log: Vec::new(),
+            cancel_requested: false,
+            passfile,
+            finished: false,
+        }
+    }
+
     fn on_progress(&mut self, p: ProgressLine) {
         let now = Instant::now();
         if let Some(n) = &p.note {
             self.log.push(n.clone());
+            if let Some(r) = runner::parse_iops_note(n) {
+                self.iops.push(r);
+            }
+            // Endurance announces "cycle 2/5" before each cycle.
+            if let Some(c) = n.strip_prefix("cycle ")
+                && c.contains('/')
+                && !c.contains(':')
+            {
+                self.cycle = Some(format!("cycle {c}"));
+            }
         }
+        let unit = p.unit();
+        let rated = match unit {
+            Unit::Bytes => true,
+            Unit::Points => p.total >= MIN_RATE_TOTAL,
+            Unit::Millis => false,
+        };
         let same_phase = self.cur.as_ref().is_some_and(|c| c.phase == p.phase);
         if !same_phase {
-            if p.is_bytes() {
-                self.series.push((p.phase.clone(), Vec::new()));
+            let name = match &self.cycle {
+                Some(c) => format!("{c} · {}", p.phase),
+                None => p.phase.clone(),
+            };
+            match unit {
+                Unit::Bytes => self.series.push((name, Vec::new())),
+                Unit::Points if rated => self.rates.push((name, Vec::new())),
+                _ => {}
             }
             self.last_sample = Some((now, p.pos));
-        } else if p.is_bytes()
-            && let Some((t0, pos0)) = self.last_sample
-        {
+        } else if rated && let Some((t0, pos0)) = self.last_sample {
             let dt = now.duration_since(t0).as_secs_f64();
             if dt >= 0.5 && p.pos >= pos0 {
-                let mbps = (p.pos - pos0) as f64 / dt / 1e6;
+                let per_sec = (p.pos - pos0) as f64 / dt;
                 let x = now.duration_since(self.started).as_secs_f64();
-                if let Some(s) = self.series.last_mut() {
-                    s.1.push([x, mbps]);
+                let (target, y) = if unit == Unit::Bytes {
+                    (&mut self.series, per_sec / 1e6)
+                } else {
+                    (&mut self.rates, per_sec)
+                };
+                if let Some(s) = target.last_mut() {
+                    s.1.push([x, y]);
                 }
                 self.last_sample = Some((now, p.pos));
             }
         }
         self.cur = Some(p);
+    }
+
+    /// Live readout for the current phase: "12.3 MB/s", "41 points/s", or
+    /// the random-I/O countdown.
+    fn readout(&self) -> Option<String> {
+        let p = self.cur.as_ref()?;
+        let last =
+            |v: &[(String, Vec<[f64; 2]>)]| v.last().and_then(|s| s.1.last()).map(|pt| pt[1]);
+        match p.unit() {
+            Unit::Bytes => last(&self.series).map(|v| format!("{v:.1} MB/s")),
+            Unit::Points if p.total >= MIN_RATE_TOTAL => {
+                last(&self.rates).map(|v| format!("{v:.0} points/s"))
+            }
+            Unit::Points => None,
+            Unit::Millis => Some(format!(
+                "measuring IOPS, {:.0} s left",
+                (p.total.saturating_sub(p.pos)) as f64 / 1000.0
+            )),
+        }
     }
 }
 
@@ -334,6 +573,7 @@ struct Outcome {
     result: Result<Value, String>,
     log: Vec<String>,
     series: Vec<(String, Vec<[f64; 2]>)>,
+    rates: Vec<(String, Vec<[f64; 2]>)>,
     seconds: f64,
 }
 
@@ -387,15 +627,35 @@ enum View {
     History,
 }
 
+#[derive(Clone)]
 enum Pick {
     OpenImageDevice,
     FlashImage,
     BackupOutput,
+    RecoveryFile,
+    InspectImage,
+    /// Save an HTML report; the String is the suggested file name.
+    ReportOutput(String),
+}
+
+/// "Inspect image…" result window.
+struct Inspected {
+    path: PathBuf,
+    info: Result<udt_core::ops::image::ImageInfo, String>,
+}
+
+/// A report waiting for its save path: (html, number of results).
+struct PendingReport {
+    html: String,
+    entries: usize,
 }
 
 pub struct App {
     ctx: egui::Context,
+    /// The CLI found next to udt-gui or on PATH.
     udt: Option<PathBuf>,
+    /// Run /usr/bin/udt (which the polkit policy names) when it exists.
+    prefer_system: bool,
     poller: Poller,
     devices: Vec<Device>,
     list_error: Option<String>,
@@ -407,6 +667,10 @@ pub struct App {
     history: Option<(String, Vec<history::Entry>)>,
     picker: Option<(Pick, Receiver<Option<PathBuf>>)>,
     error: Option<String>,
+    inspected: Option<Inspected>,
+    pending_report: Option<PendingReport>,
+    /// Last report export: the saved file, or why it failed.
+    exported: Option<Result<(PathBuf, usize), String>>,
 }
 
 impl App {
@@ -414,6 +678,12 @@ impl App {
         Self {
             ctx: cc.egui_ctx.clone(),
             udt: runner::find_udt(),
+            // With the policy installed, /usr/bin/udt gets the named prompt and
+            // cached authorization; otherwise stay with the CLI we were built with.
+            prefer_system: runner::policy_installed() && runner::system_udt().is_some(),
+            inspected: None,
+            pending_report: None,
+            exported: None,
             poller: Poller::start(cc.egui_ctx.clone()),
             devices: Vec::new(),
             list_error: None,
@@ -433,30 +703,101 @@ impl App {
         self.devices.iter().find(|d| &d.path == s)
     }
 
+    /// The CLI to run: /usr/bin/udt when preferred and installed (so the polkit
+    /// policy applies), else the one found next to us / on PATH.
+    fn cli(&self) -> Option<PathBuf> {
+        self.prefer_system
+            .then(runner::system_udt)
+            .flatten()
+            .or_else(|| self.udt.clone())
+    }
+
     fn pick(&mut self, what: Pick, ctx: &egui::Context) {
         let (tx, rx) = channel();
         let ctx = ctx.clone();
-        let save = matches!(what, Pick::BackupOutput);
+        let kind = what.clone();
         // rfd's blocking dialog runs on its own thread (fine on Linux), so the UI stays live.
         std::thread::spawn(move || {
-            let d = rfd::FileDialog::new();
-            let r = if save {
-                d.add_filter("zstd-compressed image", &["zst"])
-                    .add_filter("raw image", &["img"])
-                    .set_file_name("backup.img.zst")
-                    .save_file()
-            } else {
-                d.add_filter(
-                    "disk images",
-                    &["img", "iso", "gz", "xz", "zst", "raw", "bin"],
-                )
-                .add_filter("all files", &["*"])
-                .pick_file()
-            };
+            let r = dialog(&kind);
             let _ = tx.send(r);
             ctx.request_repaint();
         });
         self.picker = Some((what, rx));
+    }
+}
+
+/// Show the file dialog for `what` (blocking; call off the UI thread).
+fn dialog(what: &Pick) -> Option<PathBuf> {
+    let d = rfd::FileDialog::new();
+    let d = match what {
+        Pick::BackupOutput => d
+            .add_filter("zstd-compressed image", &["zst"])
+            .add_filter("raw image", &["img"])
+            .set_file_name("backup.img.zst"),
+        Pick::RecoveryFile => {
+            let dir = history::state_dir();
+            let d = d
+                .add_filter("udt probe recovery file", &["bin"])
+                .add_filter("all files", &["*"]);
+            if dir.is_dir() {
+                d.set_directory(dir)
+            } else {
+                d
+            }
+        }
+        Pick::ReportOutput(name) => d
+            .add_filter("HTML report", &["html"])
+            .set_file_name(name.as_str()),
+        Pick::OpenImageDevice | Pick::FlashImage | Pick::InspectImage => d
+            .add_filter(
+                "disk images",
+                &["img", "iso", "gz", "xz", "zst", "raw", "bin"],
+            )
+            .add_filter("all files", &["*"]),
+    };
+    if matches!(what, Pick::BackupOutput | Pick::ReportOutput(_)) {
+        d.save_file()
+    } else {
+        d.pick_file()
+    }
+}
+
+/// "Kingston DataTraveler 3.0" → "kingston-datatraveler-3-0" (as `udt report`).
+fn slug(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .split('-')
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+impl App {
+    /// Build an HTML report in-process (same as `udt report`) from the
+    /// history in our own home, then ask where to save it.
+    fn export_report(&mut self, dev: Option<&Device>, ctx: &egui::Context) {
+        let entries = history::load(dev.map(|d| d.fingerprint.as_str()));
+        let html = udt_core::report::html(dev, &entries);
+        let who = dev
+            .map(Device::display_name)
+            .unwrap_or_else(|| "all".into());
+        let name = format!(
+            "udt-report-{}-{}.html",
+            slug(&who),
+            &udt_core::report::date(history::now())[..10]
+        );
+        self.pending_report = Some(PendingReport {
+            html,
+            entries: entries.len(),
+        });
+        self.pick(Pick::ReportOutput(name), ctx);
     }
 
     // ── event pumping ──
@@ -495,6 +836,32 @@ impl App {
                         f.output = Some(p);
                     }
                 }
+                (Pick::RecoveryFile, Some(p)) => {
+                    if let Some(f) = &mut self.form {
+                        f.recovery = Some(p);
+                    }
+                }
+                (Pick::InspectImage, Some(p)) => {
+                    // Reading an image needs no root: run the inspection in-process.
+                    self.inspected = Some(Inspected {
+                        info: udt_core::ops::image::inspect(&p).map_err(|e| e.to_string()),
+                        path: p,
+                    });
+                }
+                (Pick::ReportOutput(_), Some(p)) => {
+                    if let Some(r) = self.pending_report.take() {
+                        self.exported = Some(
+                            std::fs::write(&p, r.html)
+                                .map(|()| {
+                                    // No-op unless the GUI itself runs under sudo.
+                                    history::give_to_user(&p);
+                                    (p.clone(), r.entries)
+                                })
+                                .map_err(|e| format!("could not write {}: {e}", p.display())),
+                        );
+                    }
+                }
+                (Pick::ReportOutput(_), None) => self.pending_report = None,
                 (_, None) => {}
             }
             self.picker = None;
@@ -523,28 +890,15 @@ impl App {
                     }
                 }),
             };
-            // Under pkexec the CLI logs history in root's home; mirror it into ours.
-            if job.run.elevated
-                && job.dev.transport != Transport::File
-                && let Ok(v) = &result
-                && !(job.op == Op::Verify && v["mode"] == "filesystem")
-            {
-                let _ = history::record(&history::Entry {
-                    time: history::now(),
-                    fingerprint: job.dev.fingerprint.clone(),
-                    device: job.dev.path.clone(),
-                    name: job.dev.display_name(),
-                    op: job.op.sub().into(),
-                    summary: report::summary(job.op.sub(), v),
-                    report: v.clone(),
-                });
-            }
+            // History needs no mirroring here: under pkexec the CLI sees
+            // PKEXEC_UID and already writes to the invoking user's home.
             let out = Outcome {
                 op: job.op,
                 title: job.title.clone(),
                 result,
                 log: std::mem::take(&mut job.log),
                 series: std::mem::take(&mut job.series),
+                rates: std::mem::take(&mut job.rates),
                 seconds: job.started.elapsed().as_secs_f64(),
             };
             let path = job.dev.path.clone();
@@ -573,7 +927,7 @@ impl App {
 
     fn start(&mut self, f: Form) {
         self.error = None;
-        let Some(udt) = self.udt.clone() else {
+        let Some(udt) = self.cli() else {
             self.error = Some(
                 "The `udt` command-line tool was not found next to udt-gui or on PATH.".into(),
             );
@@ -608,20 +962,13 @@ impl App {
         match runner::spawn(&udt, &args, elevate, move || ctx.request_repaint()) {
             Ok(run) => {
                 self.selected = Some(f.dev.path.clone());
-                self.job = Some(Job {
-                    op: f.op,
-                    title: format!("{} — {}", f.op.label(), f.dev.name),
-                    dev: f.dev,
+                self.job = Some(Job::new(
+                    f.op,
+                    format!("{} — {}", f.op.label(), f.dev.name),
+                    f.dev,
                     run,
-                    started: Instant::now(),
-                    cur: None,
-                    last_sample: None,
-                    series: Vec::new(),
-                    log: Vec::new(),
-                    cancel_requested: false,
                     passfile,
-                    finished: false,
-                });
+                ));
                 self.view = View::Result;
             }
             Err(e) => {
@@ -753,7 +1100,7 @@ fn utc(ts: u64) -> String {
     )
 }
 
-fn speed_plot(ui: &mut Ui, id: &str, series: &[(String, Vec<[f64; 2]>)]) {
+fn speed_plot(ui: &mut Ui, id: &str, y_label: &str, series: &[(String, Vec<[f64; 2]>)]) {
     if series.iter().all(|s| s.1.is_empty()) {
         return;
     }
@@ -761,7 +1108,7 @@ fn speed_plot(ui: &mut Ui, id: &str, series: &[(String, Vec<[f64; 2]>)]) {
         .height(200.0)
         .include_y(0.0)
         .x_axis_label("seconds")
-        .y_axis_label("MB/s")
+        .y_axis_label(y_label)
         .legend(egui_plot::Legend::default())
         .allow_scroll(false)
         .show(ui, |p| {
@@ -790,24 +1137,149 @@ impl App {
                 let ctx = ui.ctx().clone();
                 self.pick(Pick::OpenImageDevice, &ctx);
             }
-            ui.with_layout(
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| match &self.udt {
+            if ui
+                .button("Inspect image…")
+                .on_hover_text("Compression, size, ISO type and bootability of an image file")
+                .clicked()
+            {
+                let ctx = ui.ctx().clone();
+                self.pick(Pick::InspectImage, &ctx);
+            }
+            if ui
+                .button("Report (all drives)…")
+                .on_hover_text("Export every recorded result as one HTML report")
+                .clicked()
+            {
+                let ctx = ui.ctx().clone();
+                self.export_report(None, &ctx);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                match self.cli() {
                     None => {
                         ui.colored_label(BAD, "udt CLI not found");
                     }
                     Some(p) => {
+                        let policy = runner::policy_installed();
                         let mode = if runner::is_root() {
                             "running as root"
+                        } else if policy
+                            && runner::pkexec_program(&p) == Path::new(runner::SYSTEM_UDT)
+                        {
+                            "privileged steps via pkexec (udt policy)"
                         } else {
                             "privileged steps via pkexec"
                         };
                         ui.label(RichText::new(mode).weak())
                             .on_hover_text(format!("CLI: {}", p.display()));
                     }
-                },
-            );
+                }
+                if runner::system_udt().is_some()
+                    && self
+                        .udt
+                        .as_ref()
+                        .is_some_and(|u| runner::pkexec_program(u) != Path::new(runner::SYSTEM_UDT))
+                {
+                    ui.checkbox(&mut self.prefer_system, "use /usr/bin/udt")
+                        .on_hover_text(if runner::policy_installed() {
+                            "Run the installed CLI: the udt polkit policy applies to it, so the \
+                             password prompt names udt and is remembered for a few minutes."
+                        } else {
+                            "Run the installed CLI instead of the one next to udt-gui. Install \
+                             packaging/linux/org.udt.policy to get a udt-specific, cached prompt."
+                        });
+                }
+            });
         });
+        if let Some(e) = &self.exported {
+            let mut close = false;
+            ui.horizontal(|ui| match e {
+                Ok((p, n)) => {
+                    ui.colored_label(
+                        GOOD,
+                        format!("Report saved to {} ({n} result(s))", p.display()),
+                    );
+                    if ui.button("Open").clicked() {
+                        open_file(p);
+                    }
+                    if ui.small_button("Dismiss").clicked() {
+                        close = true;
+                    }
+                }
+                Err(e) => {
+                    ui.colored_label(BAD, e);
+                    if ui.small_button("Dismiss").clicked() {
+                        close = true;
+                    }
+                }
+            });
+            if close {
+                self.exported = None;
+            }
+        }
+    }
+
+    fn inspect_window(&mut self, ctx: &egui::Context) {
+        let Some(ins) = &self.inspected else { return };
+        let mut open = true;
+        egui::Window::new("Inspect image")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(480.0)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(ins.path.display().to_string()).strong());
+                ui.add_space(4.0);
+                match &ins.info {
+                    Err(e) => {
+                        ui.colored_label(BAD, e);
+                    }
+                    Ok(i) => {
+                        egui::Grid::new("inspect").num_columns(2).show(ui, |ui| {
+                            kv(ui, "file size", units::bytes(i.file_size));
+                            kv(ui, "compression", format!("{:?}", i.compression));
+                            kv(
+                                ui,
+                                "image size",
+                                i.size
+                                    .map(units::bytes)
+                                    .unwrap_or_else(|| "unknown until decompressed".into()),
+                            );
+                            kv(
+                                ui,
+                                "partition table",
+                                i.partition_table.as_deref().unwrap_or("none"),
+                            );
+                            if let Some(iso) = &i.iso {
+                                kv(ui, "ISO volume", &iso.volume_id);
+                                kv(
+                                    ui,
+                                    "hybrid (USB-bootable)",
+                                    if iso.hybrid {
+                                        RichText::new("yes").color(GOOD)
+                                    } else {
+                                        RichText::new("no").color(WARN)
+                                    },
+                                );
+                                kv(
+                                    ui,
+                                    "Windows installer",
+                                    if iso.windows {
+                                        RichText::new("yes: raw writing won't boot").color(WARN)
+                                    } else {
+                                        RichText::new("no")
+                                    },
+                                );
+                            }
+                        });
+                        for w in &i.warnings {
+                            ui.colored_label(WARN, w);
+                        }
+                    }
+                }
+            });
+        if !open {
+            self.inspected = None;
+        }
     }
 
     fn drive_list(&mut self, ui: &mut Ui) {
@@ -981,18 +1453,16 @@ impl App {
                 self.view = View::History;
                 self.history = Some((d.fingerprint.clone(), history::load(Some(&d.fingerprint))));
             }
+            if ui
+                .button("Export report…")
+                .on_hover_text("Standalone HTML report: identity, verdicts, charts, surface map")
+                .clicked()
+            {
+                let ctx = ui.ctx().clone();
+                self.export_report(Some(&d), &ctx);
+            }
             ui.separator();
-            for op in [
-                Op::Probe,
-                Op::Verify,
-                Op::Bench,
-                Op::Scan,
-                Op::Format,
-                Op::Encrypt,
-                Op::Flash,
-                Op::Backup,
-                Op::Wipe,
-            ] {
+            for op in Op::ALL {
                 let block = if busy {
                     Some("Another operation is running".to_string())
                 } else if op.writes() {
@@ -1009,7 +1479,7 @@ impl App {
                 let b = ui.add_enabled(block.is_none(), egui::Button::new(op.label()));
                 let b = match &block {
                     Some(why) => b.on_disabled_hover_text(why),
-                    None => b,
+                    None => b.on_hover_text(op.hover()),
                 };
                 if b.clicked() {
                     self.request(op, &d);
@@ -1041,6 +1511,9 @@ impl App {
             if job.run.elevated {
                 ui.label(RichText::new("running as root via pkexec").small().weak());
             }
+            if let Some(c) = &job.cycle {
+                ui.label(RichText::new(c).strong().color(INFO));
+            }
             match &job.cur {
                 Some(p) => {
                     let frac = if p.total > 0 {
@@ -1048,17 +1521,16 @@ impl App {
                     } else {
                         0.0
                     };
-                    let detail = if p.is_bytes() {
-                        format!("{} / {}", units::bytes(p.pos), units::bytes(p.total))
-                    } else {
-                        format!("{} / {}", p.pos, p.total)
+                    let detail = match p.unit() {
+                        Unit::Bytes => {
+                            format!("{} / {}", units::bytes(p.pos), units::bytes(p.total))
+                        }
+                        Unit::Millis => String::new(),
+                        Unit::Points => format!("{} / {}", p.pos, p.total),
                     };
                     let speed = job
-                        .series
-                        .last()
-                        .filter(|s| s.0 == p.phase)
-                        .and_then(|s| s.1.last())
-                        .map(|pt| format!("  ·  {:.1} MB/s", pt[1]))
+                        .readout()
+                        .map(|r| format!("  ·  {r}"))
                         .unwrap_or_default();
                     ui.label(RichText::new(format!("{}  {detail}{speed}", p.phase)).strong());
                     ui.add(
@@ -1088,7 +1560,11 @@ impl App {
                 }
             });
             ui.add_space(6.0);
-            speed_plot(ui, "live_speed", &job.series);
+            // Byte phases get MB/s; probe phases count sample points, random
+            // I/O counts milliseconds (IOPS arrive as each phase ends).
+            speed_plot(ui, "live_speed", "MB/s", &job.series);
+            speed_plot(ui, "live_rate", "points/s", &job.rates);
+            iops_table(ui, &job.iops);
             log_lines(ui, &job.log);
             ui.collapsing("Command", |ui| ui.monospace(&job.run.command_line));
             ui.ctx().request_repaint_after(Duration::from_millis(250));
@@ -1106,10 +1582,15 @@ impl App {
             Ok(v) => report::show(ui, o.op.sub(), v),
             Err(e) => report::banner(ui, "Did not complete", e, BAD),
         }
-        if !o.series.is_empty() {
+        if o.series.iter().any(|s| !s.1.is_empty()) {
             ui.add_space(6.0);
             ui.label(RichText::new("Live speed during the run").strong());
-            speed_plot(ui, "done_speed", &o.series);
+            speed_plot(ui, "done_speed", "MB/s", &o.series);
+        }
+        if o.rates.iter().any(|s| !s.1.is_empty()) {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Sampling rate during the run").strong());
+            speed_plot(ui, "done_rate", "points/s", &o.rates);
         }
         log_lines(ui, &o.log);
     }
@@ -1148,6 +1629,27 @@ impl App {
                     ui.end_row();
                 }
             });
+    }
+}
+
+/// IOPS of the random-I/O phases finished so far.
+fn iops_table(ui: &mut Ui, iops: &[(String, f64)]) {
+    if iops.is_empty() {
+        return;
+    }
+    egui::Grid::new("live_iops").num_columns(2).show(ui, |ui| {
+        for (phase, n) in iops {
+            kv(ui, phase, RichText::new(format!("{n:.0} IOPS")).strong());
+        }
+    });
+}
+
+/// Open a file in the desktop's default app (and reap the helper).
+fn open_file(p: &std::path::Path) {
+    if let Ok(mut c) = std::process::Command::new("xdg-open").arg(p).spawn() {
+        std::thread::spawn(move || {
+            let _ = c.wait();
+        });
     }
 }
 
@@ -1358,7 +1860,7 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(RichText::new("DESTRUCTIVE").strong().color(BAD));
-                        ui.label("All data on this device will be lost.");
+                        ui.label(f.danger_text());
                         for p in &f.dev.partitions {
                             ui.label(
                                 RichText::new(format!(
@@ -1387,7 +1889,7 @@ impl App {
             }
             ui.horizontal(|ui| {
                 let label = if f.destructive() {
-                    RichText::new(format!("Erase and {}", f.op.label().to_lowercase())).color(BAD)
+                    RichText::new(f.start_label()).color(BAD)
                 } else {
                     RichText::new("Start")
                 };
@@ -1595,6 +2097,109 @@ fn form_params(ui: &mut Ui, f: &mut Form, pick: &mut Option<Pick>) {
             combo(ui, "wipe", &mut f.wipe_mode, &WIPE_MODES);
             ui.checkbox(&mut f.wipe_verify, "Read everything back to confirm");
         }
+        Op::Hash => {
+            ui.label("Reads the drive and computes its SHA-256; nothing is written.");
+            egui::Grid::new("hash_form").num_columns(2).show(ui, |ui| {
+                ui.label("Only the first");
+                ui.add(
+                    egui::TextEdit::singleline(&mut f.hash_len)
+                        .hint_text("whole drive")
+                        .desired_width(140.0),
+                )
+                .on_hover_text("e.g. the exact size of an image you flashed (4G, 1500M, or bytes)");
+                ui.end_row();
+                ui.label("Expected SHA-256");
+                ui.add(
+                    egui::TextEdit::singleline(&mut f.hash_expect)
+                        .hint_text("optional: compare against this")
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(300.0),
+                );
+                ui.end_row();
+            });
+            if let Some(len) = units::parse_size(f.hash_len.trim()) {
+                ui.label(
+                    RichText::new(format!("Hashes {}", units::bytes(len.min(f.dev.size))))
+                        .small()
+                        .weak(),
+                );
+            }
+        }
+        Op::Endurance => {
+            ui.label(
+                "Writes and verifies the whole drive repeatedly, tracking speed and new bad \
+                 sectors per cycle. Each cycle takes as long as a full verify.",
+            );
+            ui.horizontal(|ui| {
+                ui.label("Cycles");
+                ui.add(egui::DragValue::new(&mut f.cycles).range(1..=1000));
+                ui.label(
+                    RichText::new(format!(
+                        "= {} written",
+                        units::bytes(f.dev.size.saturating_mul(f.cycles as u64))
+                    ))
+                    .weak(),
+                );
+            });
+            ui.checkbox(
+                &mut f.stop_on_error,
+                "Stop at the first cycle that finds bad sectors",
+            );
+        }
+        Op::Recover => {
+            ui.label(
+                "If a probe was interrupted (crash, unplug), the blocks it overwrote are \
+                 still in its recovery file. This writes them back.",
+            );
+            ui.add_space(4.0);
+            if f.recovery_files.is_empty() {
+                ui.label(
+                    RichText::new(format!(
+                        "No recovery files in {}: probes that finish clean up after themselves.",
+                        history::state_dir().display()
+                    ))
+                    .small()
+                    .weak(),
+                );
+            }
+            for p in f.recovery_files.clone() {
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let mine = recovery_matches(&p, &f.dev);
+                let text = if mine {
+                    RichText::new(format!("{name}  (from {})", f.dev.path)).strong()
+                } else {
+                    RichText::new(name)
+                };
+                ui.radio_value(&mut f.recovery, Some(p), text);
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Choose other file…").clicked() {
+                    *pick = Some(Pick::RecoveryFile);
+                }
+                if let Some(p) = f
+                    .recovery
+                    .as_ref()
+                    .filter(|p| !f.recovery_files.contains(p))
+                {
+                    ui.label(p.display().to_string());
+                }
+            });
+            if let Some(p) = &f.recovery
+                && !recovery_matches(p, &f.dev)
+            {
+                ui.colored_label(
+                    WARN,
+                    format!(
+                        "This file was not taken from {} (device names can change after \
+                         replugging; make sure it is the same drive).",
+                        f.dev.path
+                    ),
+                );
+            }
+        }
     }
 }
 
@@ -1616,5 +2221,105 @@ impl eframe::App for App {
             });
         egui::CentralPanel::default_margins().show(ui, |ui| self.device_panel(ui));
         self.form_dialog(&ctx);
+        self.inspect_window(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scratch image file as a Device (never a real block device).
+    fn image_dev(tag: &str) -> (PathBuf, Device) {
+        let p = std::env::temp_dir().join(format!("udt-gui-form-{tag}-{}.img", std::process::id()));
+        std::fs::File::create(&p).unwrap().set_len(8 << 20).unwrap();
+        let d = device::resolve(&p.display().to_string()).unwrap();
+        (p, d)
+    }
+
+    #[test]
+    fn hash_form_args_and_validation() {
+        let (p, d) = image_dev("hash");
+        let mut f = Form::new(Op::Hash, d.clone());
+        assert!(!f.destructive());
+        assert!(f.blocker().is_none());
+        assert_eq!(f.args(None), vec!["hash".to_string(), d.path.clone()]);
+        f.hash_len = "4x".into();
+        assert!(f.blocker().is_some());
+        f.hash_len = "4M".into();
+        f.hash_expect = "abc".into();
+        assert!(f.blocker().is_some());
+        f.hash_expect = "AB".repeat(32);
+        assert!(f.blocker().is_none());
+        assert_eq!(
+            f.args(None),
+            vec![
+                "hash".to_string(),
+                d.path.clone(),
+                "--len".into(),
+                "4M".into(),
+                "--expect".into(),
+                "ab".repeat(32),
+            ]
+        );
+        std::fs::remove_file(p).ok();
+    }
+
+    #[test]
+    fn endurance_and_recover_need_confirmation() {
+        let (p, d) = image_dev("endu");
+        let mut f = Form::new(Op::Endurance, d.clone());
+        f.cycles = 5;
+        f.stop_on_error = true;
+        assert!(f.destructive());
+        assert!(f.blocker().is_some_and(|b| b.contains("Type")));
+        f.typed = d.name.clone();
+        assert!(f.blocker().is_none());
+        assert_eq!(
+            f.args(None),
+            vec![
+                "endurance".to_string(),
+                d.path.clone(),
+                "--cycles".into(),
+                "5".into(),
+                "--stop-on-error".into(),
+                "-y".into(),
+            ]
+        );
+
+        let mut f = Form::new(Op::Recover, d.clone());
+        f.typed = d.name.clone();
+        f.recovery = None;
+        assert!(f.blocker().is_some_and(|b| b.contains("recovery file")));
+        let rec = PathBuf::from(format!(
+            "/x/probe-backup{}-123.bin",
+            d.path.replace('/', "_")
+        ));
+        assert!(recovery_matches(&rec, &d));
+        assert!(!recovery_matches(
+            Path::new("/x/probe-backup_dev_sdz-1.bin"),
+            &d
+        ));
+        f.recovery = Some(rec.clone());
+        assert!(f.blocker().is_none());
+        assert_eq!(
+            f.args(None),
+            vec![
+                "recover".to_string(),
+                rec.display().to_string(),
+                d.path.clone(),
+                "-y".into(),
+            ]
+        );
+        std::fs::remove_file(p).ok();
+    }
+
+    #[test]
+    fn report_file_slug() {
+        assert_eq!(
+            slug("Kingston DataTraveler 3.0"),
+            "kingston-datatraveler-3-0"
+        );
+        assert_eq!(slug("--all--"), "all");
     }
 }

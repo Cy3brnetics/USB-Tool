@@ -454,6 +454,7 @@ fn write_recovery(
         f.write_all(d).map_err(io)?;
     }
     f.sync_all().map_err(io)?;
+    crate::history::give_to_user(&path);
     Ok(path)
 }
 
@@ -800,8 +801,11 @@ pub fn verify_dir(dir: &Path, keep_files: bool, ctx: &Ctx) -> Result<VerifyRepor
         ctx,
     );
     drop(targets);
-    if !keep_files {
-        for (p, _) in &files {
+    for (p, _) in &files {
+        if keep_files {
+            // Kept test files live on the user's filesystem: hand them back.
+            crate::history::give_to_user(p);
+        } else {
             let _ = fs::remove_file(p);
         }
     }

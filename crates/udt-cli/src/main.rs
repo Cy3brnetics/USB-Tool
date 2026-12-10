@@ -577,6 +577,9 @@ fn run(cli: &Cli, ctx: &Ctx) -> Result<ExitCode> {
             let d = device::resolve(device)?;
             let t = Target::open(&d.path, Access::Read)?;
             let r = image::backup(&t, output, ctx)?;
+            // Under sudo/pkexec the image is the user's file, not root's.
+            history::give_to_user(output);
+            history::give_to_user(Path::new(&format!("{}.sha256", r.output)));
             record(&d, "backup", r.output.clone(), &r);
             emit(json, &r, |r| {
                 println!("{} backed up {} → {}", ok("✔"), r.source, r.output);
@@ -679,16 +682,22 @@ fn run(cli: &Cli, ctx: &Ctx) -> Result<ExitCode> {
             device,
             danger,
         } => {
-            let (_d, t) = prepare_write(
+            let (d, t) = prepare_write(
                 device,
                 "restore blocks from a probe recovery file",
                 danger,
                 true,
             )?;
             let n = capacity::restore_recovery(file, &t)?;
-            println!(
-                "{} recovery complete — {n} block(s) needed rewriting",
-                ok("✔")
+            emit(
+                json,
+                &serde_json::json!({ "file": file, "device": d.path, "rewritten": n }),
+                |_| {
+                    println!(
+                        "{} recovery complete — {n} block(s) needed rewriting",
+                        ok("✔")
+                    )
+                },
             );
         }
         Cmd::Endurance {
@@ -708,7 +717,7 @@ fn run(cli: &Cli, ctx: &Ctx) -> Result<ExitCode> {
                 stop_on_error: *stop_on_error,
             };
             let r = endurance::endurance(&t, &opts, ctx, |c| {
-                if !json {
+                if !json || cli.progress_json {
                     ctx.progress.note(&format!(
                         "cycle {}: write {} (min {}), read {}, {} bad ({} new) in {}",
                         c.n,

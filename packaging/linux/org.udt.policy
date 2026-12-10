@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  polkit action for udt-gui. udt-gui runs privileged steps as
+  `pkexec /usr/bin/udt …`; pkexec picks the action whose exec.path annotation
+  equals that exact path, so the prompt names udt and, with auth_admin_keep,
+  polkit remembers the authorization for a few minutes in your login session
+  instead of asking for every operation.
+
+  Install: install -Dm644 org.udt.policy /usr/share/polkit-1/actions/org.udt.policy
+-->
+<policyconfig>
+  <vendor>udt</vendor>
+  <icon_name>udt-gui</icon_name>
+
+  <action id="org.udt.run">
+    <description>Test or modify a storage device with udt</description>
+    <message>Authentication is required to test or modify a storage device</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/udt</annotate>
+  </action>
+</policyconfig>

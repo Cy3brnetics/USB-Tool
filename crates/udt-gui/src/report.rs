@@ -79,27 +79,6 @@ pub fn verdict(r: &Value) -> Option<(String, String, Color32)> {
     })
 }
 
-/// One-line summary used for the history log.
-pub fn summary(op: &str, r: &Value) -> String {
-    match op {
-        "probe" | "verify" => verdict(r).map(|v| v.0).unwrap_or_default(),
-        "bench" => {
-            let g = &r["rating"];
-            format!("grade {} ({})", s(g, "grade"), u(g, "score"))
-        }
-        "scan" => format!(
-            "{} unreadable, {} slow regions",
-            units::bytes(u(r, "unreadable_bytes")),
-            r["slow"].as_array().map_or(0, Vec::len)
-        ),
-        "format" | "encrypt" => format!("{} {}", s(r, "table"), s(r, "fs")),
-        "wipe" => format!("{} verified={}", wipe_mode(r), r["verified"]),
-        "flash" => format!("{} verified={}", s(&r["image"], "path"), r["verified"]),
-        "backup" => s(r, "output").to_string(),
-        _ => String::new(),
-    }
-}
-
 pub fn kv(ui: &mut Ui, k: &str, v: impl Into<egui::WidgetText>) {
     ui.label(RichText::new(k).weak());
     ui.label(v);
@@ -130,6 +109,9 @@ pub fn show(ui: &mut Ui, op: &str, r: &Value) {
         "flash" => flash(ui, r),
         "backup" => backup(ui, r),
         "wipe" => wipe(ui, r),
+        "hash" => hash(ui, r),
+        "endurance" => endurance(ui, r),
+        "recover" => recover(ui, r),
         _ => {}
     }
     ui.add_space(6.0);
@@ -554,6 +536,175 @@ fn wipe(ui: &mut Ui, r: &Value) {
                 format!("{} in {}", rate(p), duration(f(p, "seconds"))),
             );
         }
+    });
+}
+
+fn hash(ui: &mut Ui, r: &Value) {
+    match r["matches"].as_bool() {
+        Some(true) => banner(ui, "Hash matches", "The expected SHA-256 was found.", GOOD),
+        Some(false) => banner(
+            ui,
+            "Hash MISMATCH",
+            "The data differs from the expected SHA-256.",
+            BAD,
+        ),
+        None => banner(
+            ui,
+            "SHA-256",
+            &format!("of the first {}", units::bytes(u(r, "bytes"))),
+            INFO,
+        ),
+    }
+    egui::Grid::new("hash").num_columns(2).show(ui, |ui| {
+        kv(ui, "target", s(r, "target"));
+        kv(ui, "hashed", units::bytes(u(r, "bytes")));
+        ui.label(RichText::new("sha256").weak());
+        let mut h = s(r, "sha256").to_string();
+        ui.add(
+            egui::TextEdit::singleline(&mut h)
+                .font(egui::TextStyle::Monospace)
+                .desired_width(520.0),
+        );
+        ui.end_row();
+        kv(
+            ui,
+            "read speed",
+            format!(
+                "{} in {}",
+                rate(&r["read"]),
+                duration(f(&r["read"], "seconds"))
+            ),
+        );
+    });
+}
+
+/// Headline + colour for an endurance `wear` value.
+pub fn wear(w: &str) -> (&'static str, &'static str, Color32) {
+    match w {
+        "stable" => ("Stable", "No errors; write speed holds steady.", GOOD),
+        "slowing" => (
+            "Slowing",
+            "No errors, but write speed dropped noticeably between cycles.",
+            WARN,
+        ),
+        "degrading" => (
+            "Degrading",
+            "Bad sectors grow from cycle to cycle: the flash is wearing out.",
+            BAD,
+        ),
+        "damaged" => ("Damaged", "Bad sectors are present (but not growing).", BAD),
+        "fake" => (
+            "Fake capacity",
+            "The drive is not as big as it claims; endurance is meaningless.",
+            BAD,
+        ),
+        _ => ("Endurance", "", INFO),
+    }
+}
+
+fn endurance(ui: &mut Ui, r: &Value) {
+    let (head, detail, color) = wear(s(r, "wear"));
+    banner(ui, head, detail, color);
+    let cycles = r["cycles"].as_array().cloned().unwrap_or_default();
+    egui::Grid::new("endurance_sum")
+        .num_columns(2)
+        .show(ui, |ui| {
+            kv(
+                ui,
+                "cycles",
+                format!("{} of {}", cycles.len(), u(r, "cycles_requested")),
+            );
+            kv(ui, "data written", units::bytes(u(r, "bytes_written")));
+            kv(
+                ui,
+                "write speed trend",
+                format!("{:+.0}% first → last cycle", f(r, "write_trend_pct")),
+            );
+            kv(ui, "time", duration(f(r, "seconds")));
+            if r["stopped_early"].as_bool() == Some(true) {
+                kv(ui, "stopped early", RichText::new("yes").color(WARN));
+            }
+        });
+    ui.add_space(6.0);
+    egui::Grid::new("endurance_cycles")
+        .num_columns(8)
+        .striped(true)
+        .spacing(vec2(14.0, 4.0))
+        .show(ui, |ui| {
+            for h in [
+                "cycle",
+                "write avg",
+                "write min",
+                "read",
+                "bad",
+                "new bad",
+                "verdict",
+                "time",
+            ] {
+                ui.label(RichText::new(h).weak());
+            }
+            ui.end_row();
+            for c in &cycles {
+                ui.label(RichText::new(u(c, "n").to_string()).strong());
+                ui.label(units::rate(f(c, "write_bps")));
+                ui.label(units::rate(f(c, "write_min_bps")));
+                ui.label(units::rate(f(c, "read_bps")));
+                let bad = u(c, "bad_bytes");
+                ui.label(if bad > 0 {
+                    RichText::new(units::bytes(bad)).color(BAD)
+                } else {
+                    RichText::new("0")
+                });
+                let new = u(c, "new_bad_bytes");
+                ui.label(if new > 0 {
+                    RichText::new(units::bytes(new)).color(BAD)
+                } else {
+                    RichText::new("0")
+                });
+                ui.label(s(&c["verdict"], "verdict"));
+                ui.label(duration(f(c, "seconds")));
+                ui.end_row();
+            }
+        });
+    // Speed per cycle: a flat line is healthy, a falling one is wear.
+    if cycles.len() > 1 {
+        let line = |k: &str| -> Vec<[f64; 2]> {
+            cycles
+                .iter()
+                .map(|c| [u(c, "n") as f64, f(c, k) / 1e6])
+                .collect()
+        };
+        ui.add_space(6.0);
+        egui_plot::Plot::new("endurance_plot")
+            .height(180.0)
+            .include_y(0.0)
+            .x_axis_label("cycle")
+            .y_axis_label("MB/s")
+            .legend(egui_plot::Legend::default())
+            .allow_scroll(false)
+            .show(ui, |p| {
+                p.line(egui_plot::Line::new("write avg", line("write_bps")));
+                p.line(egui_plot::Line::new("write min", line("write_min_bps")));
+                p.line(egui_plot::Line::new("read", line("read_bps")));
+            });
+    }
+}
+
+fn recover(ui: &mut Ui, r: &Value) {
+    let n = u(r, "rewritten");
+    banner(
+        ui,
+        "Recovery complete",
+        &if n == 0 {
+            "Every saved block was already in place.".to_string()
+        } else {
+            format!("{n} block(s) were rewritten with their original data.")
+        },
+        GOOD,
+    );
+    egui::Grid::new("recover").num_columns(2).show(ui, |ui| {
+        kv(ui, "recovery file", s(r, "file"));
+        kv(ui, "device", s(r, "device"));
     });
 }
 

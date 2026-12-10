@@ -22,13 +22,38 @@ pub struct ProgressLine {
     pub note: Option<String>,
 }
 
+/// What a phase's `total`/`pos` count (mirrors the CLI's own bar templates).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    /// Bytes: turned into MB/s.
+    Bytes,
+    /// Random-I/O phases count milliseconds; IOPS arrive as a note at the end.
+    Millis,
+    /// Probe / restore phases count sample points (or search steps).
+    Points,
+}
+
 impl ProgressLine {
-    /// Whether `total`/`pos` count bytes (and so can be turned into MB/s).
-    /// Mirrors the CLI's own bar templates: random-I/O phases count
-    /// milliseconds, probe phases count blocks.
-    pub fn is_bytes(&self) -> bool {
-        !(self.phase.starts_with("Random") || self.phase.contains("block") || self.total < 1000)
+    pub fn unit(&self) -> Unit {
+        if self.phase.starts_with("Random") {
+            Unit::Millis
+        } else if self.phase.contains("block") || self.total < 1000 {
+            Unit::Points
+        } else {
+            Unit::Bytes
+        }
     }
+}
+
+/// The note the core emits when a random-I/O phase ends:
+/// `"Random read 4K QD1: 2345 IOPS, p50 …"` → `("Random read 4K QD1", 2345.0)`.
+pub fn parse_iops_note(note: &str) -> Option<(String, f64)> {
+    let (phase, rest) = note.split_once(": ")?;
+    if !phase.starts_with("Random") {
+        return None;
+    }
+    let (n, _) = rest.split_once(" IOPS")?;
+    Some((phase.to_string(), n.trim().parse().ok()?))
 }
 
 #[derive(Debug)]
@@ -70,6 +95,34 @@ pub fn can_access(path: &str, write: bool) -> bool {
     };
     // SAFETY: c is a valid NUL-terminated string.
     unsafe { libc::access(c.as_ptr(), mode) == 0 }
+}
+
+/// Where packages install the CLI; the polkit policy
+/// (`packaging/linux/org.udt.policy`) names exactly this path.
+pub const SYSTEM_UDT: &str = "/usr/bin/udt";
+pub const POLICY_FILE: &str = "/usr/share/polkit-1/actions/org.udt.policy";
+
+/// `/usr/bin/udt`, if installed.
+pub fn system_udt() -> Option<PathBuf> {
+    Some(PathBuf::from(SYSTEM_UDT)).filter(|p| p.is_file())
+}
+
+/// Is the udt polkit action installed?
+pub fn policy_installed() -> bool {
+    Path::new(POLICY_FILE).is_file()
+}
+
+/// The program path to hand pkexec. pkexec picks the polkit action by
+/// comparing this exact string with the policy's `exec.path`, so when `udt`
+/// is the system binary reached some other way (`/bin/udt` on merged /usr,
+/// a symlink on PATH) we pass the literal `/usr/bin/udt`. That keeps the
+/// action, and with it polkit's auth_admin_keep cache, the same every time.
+pub fn pkexec_program(udt: &Path) -> PathBuf {
+    let sys = Path::new(SYSTEM_UDT);
+    match (udt.canonicalize(), sys.canonicalize()) {
+        (Ok(a), Ok(b)) if a == b => sys.to_path_buf(),
+        _ => udt.to_path_buf(),
+    }
 }
 
 /// The `udt` CLI: next to our own executable first, then on PATH.
@@ -120,6 +173,12 @@ pub fn spawn(
     elevate: bool,
     wake: impl Fn() + Send + Sync + Clone + 'static,
 ) -> std::io::Result<Running> {
+    let program = if elevate {
+        pkexec_program(udt)
+    } else {
+        udt.to_path_buf()
+    };
+    let udt = program.as_path();
     let mut cmd = if elevate {
         let mut c = Command::new("pkexec");
         c.arg(udt);
@@ -205,19 +264,43 @@ mod tests {
                 assert_eq!(p.total, 268435456);
                 assert_eq!(p.pos, 1048576);
                 assert!(p.note.is_none());
-                assert!(p.is_bytes());
+                assert_eq!(p.unit(), Unit::Bytes);
             }
             e => panic!("{e:?}"),
         }
         match parse_stderr(r#"{"phase":"Writing probe blocks","total":4096,"pos":3,"note":"x"}"#) {
             Event::Progress(p) => {
                 assert_eq!(p.note.as_deref(), Some("x"));
-                assert!(!p.is_bytes());
+                assert_eq!(p.unit(), Unit::Points);
             }
+            e => panic!("{e:?}"),
+        }
+        match parse_stderr(r#"{"phase":"Random read 4K QD1","total":2000,"pos":900,"note":null}"#) {
+            Event::Progress(p) => assert_eq!(p.unit(), Unit::Millis),
             e => panic!("{e:?}"),
         }
         assert!(matches!(parse_stderr("  ! stopping safely"), Event::Log(_)));
         assert!(matches!(parse_stderr("{not json"), Event::Log(_)));
+    }
+
+    #[test]
+    fn parses_iops_notes() {
+        assert_eq!(
+            parse_iops_note("Random read 4K QD32: 2345 IOPS, p50 120 µs, p99 900 µs"),
+            Some(("Random read 4K QD32".into(), 2345.0))
+        );
+        assert_eq!(parse_iops_note("cycle 1/3"), None);
+        assert_eq!(parse_iops_note("Random read: lots"), None);
+    }
+
+    #[test]
+    fn pkexec_path_is_stable() {
+        // Anything that isn't the system binary is passed through untouched.
+        let p = Path::new("/nonexistent/udt");
+        assert_eq!(pkexec_program(p), p);
+        if let Some(sys) = system_udt() {
+            assert_eq!(pkexec_program(&sys), Path::new(SYSTEM_UDT));
+        }
     }
 
     #[test]

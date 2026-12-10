@@ -42,8 +42,10 @@ Build: `cargo build --release` → `target/release/udt`. Raw device access needs
 
 `udt-gui` (egui) is a desktop front-end: drive cards with USB link speed and
 red flags, a one-click **"Is this drive real?"** probe with a big verdict,
-benchmark / verify / surface scan (with the surface map) / format / encrypt /
-flash / backup / wipe, live MB/s graphs, and per-drive history.
+benchmark / verify / surface scan (with the surface map) / endurance (per-cycle
+table and speed chart) / hash / format / encrypt / flash / backup / wipe /
+probe recovery, live MB/s graphs (points/s during probes, IOPS for random I/O),
+per-drive history, HTML report export, and an image inspector.
 
 ```
 cargo build -p udt -p udt-gui     # keep udt next to udt-gui (or put it on PATH)
@@ -56,6 +58,33 @@ accessible to you (needs a polkit agent; not needed for image files or the `disk
 group). Destructive actions need the device name typed in, as on the CLI, and are
 disabled for system disks. "Open image file…" lets you try everything on a plain file
 (`truncate -s 1G test.img`).
+
+Reports and image inspection run in-process as you (no root). Backups, kept
+`verify --keep` test files and probe recovery files are handed back to you
+(chowned to `PKEXEC_UID`/`SUDO_UID`) rather than left owned by root.
+
+### Installing (polkit policy, menu entry)
+
+```
+install -Dm755 target/release/udt     /usr/bin/udt
+install -Dm755 target/release/udt-gui /usr/bin/udt-gui
+install -Dm644 packaging/linux/org.udt.policy  /usr/share/polkit-1/actions/org.udt.policy
+install -Dm644 packaging/linux/udt-gui.desktop /usr/share/applications/udt-gui.desktop
+install -Dm644 assets/icon.svg /usr/share/icons/hicolor/scalable/apps/udt-gui.svg
+```
+
+The policy defines the action `org.udt.run` for exactly `/usr/bin/udt`
+(`org.freedesktop.policykit.exec.path`), so the password prompt says
+"Authentication is required to test or modify a storage device" instead of
+pkexec's generic message. It uses `auth_admin_keep`: after you authenticate
+once, polkit remembers it for a few minutes (about five by default) in your
+login session, so back-to-back operations don't ask again. That only works if
+every run uses the same action, so the GUI always hands pkexec the literal
+`/usr/bin/udt` (even when it found the CLI as `/bin/udt` or through a symlink).
+When the policy is installed and `/usr/bin/udt` exists, the GUI prefers it over
+a `udt` next to `udt-gui`; the "use /usr/bin/udt" checkbox in the top bar
+switches between the two (a development `target/debug/udt` falls back to the
+generic pkexec action, which prompts every time on most distributions).
 
 `--progress-json` is a global CLI flag for front-ends: progress goes to stderr as JSON
 lines `{"phase":…,"total":…,"pos":…,"note":…}`, and a `cancel` line on stdin stops the
