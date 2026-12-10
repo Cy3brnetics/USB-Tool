@@ -22,6 +22,7 @@ microSD cards, and USB SSD/HDD enclosures, on Linux, Windows and macOS.
 | Batch | `batch <op>`: probe / verify / scan / bench / wipe / format / flash across many drives in parallel, `--all` + `--exclude`, one confirmation, summary table |
 | Reports | `report`: self-contained HTML (light/dark), drive identity, verdict at a glance, speed charts, surface map, endurance table |
 | Probe refinement | binary search past the grid step pins a non-wrapping fake's real capacity to one block |
+| File recovery | `carve`: read-only signature carving (PhotoRec-style) of JPEG (marker walk, EXIF thumbnails, MPF), PNG, GIF, PDF, ZIP/DOCX/XLSX/PPTX/ODF/EPUB, MP4/MOV/3GP/M4A/HEIC/AVIF (box walk), AVI/WAV (RIFF, OpenDML), CR2/NEF/ARW/DNG/TIFF (IFD walk), MP3 (ID3 + frame chain), MKV/WebM; cluster-step scanning on FAT/exFAT, bad sectors bisected and skipped, per-type size limits, refuses an output directory on the source drive |
 | GUI (Linux) | `udt-gui` (egui): drive cards with link speed / flags / findings, one-click "Is this drive real?" verdict, all operations with forms and type-the-name confirmation, live progress + MB/s graph, surface-map grid, result views, history; privileged steps run the CLI via pkexec with `--progress-json`, cancel via stdin |
 
 ## Next
@@ -41,7 +42,6 @@ microSD cards, and USB SSD/HDD enclosures, on Linux, Windows and macOS.
 6. **Encryption, portable**: VeraCrypt-compatible containers and BitLocker To Go
    so encrypted sticks open on any OS.
 7. **Native exFAT** formatter (no external tool dependency).
-8. **File recovery**: signature carving (photo/video) from damaged cards.
-9. **Reports**: PDF export and a shareable result card (HTML done).
-10. **Fake-drive database**: opt-in anonymous submission of VID/PID + claimed vs
+8. **Reports**: PDF export and a shareable result card (HTML done).
+9. **Fake-drive database**: opt-in anonymous submission of VID/PID + claimed vs
     real capacity to flag known counterfeit models instantly.

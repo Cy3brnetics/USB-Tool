@@ -3,6 +3,7 @@
 
 pub mod bench;
 pub mod capacity;
+pub mod carve;
 pub mod endurance;
 pub mod format;
 pub mod hash;
