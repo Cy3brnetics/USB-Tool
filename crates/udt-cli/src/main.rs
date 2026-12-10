@@ -10,7 +10,7 @@ use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
 use udt_core::device::{self, Device, Transport, usb};
 use udt_core::io::{Access, Target};
-use udt_core::ops::{bench, capacity, endurance, format, hash, image, scan, wipe};
+use udt_core::ops::{bench, capacity, carve, endurance, format, hash, image, scan, wipe};
 use udt_core::progress::{Cancel, Ctx};
 use udt_core::safety::{self, Policy};
 use udt_core::units::{self, parse_size};
@@ -208,6 +208,25 @@ enum Cmd {
         /// Show every attribute, not just the important ones.
         #[arg(long, short)]
         all: bool,
+    },
+    /// Recover deleted/lost files by signature carving (read-only, PhotoRec-style).
+    Carve {
+        device: String,
+        /// Directory for recovered files (must not be on the source drive).
+        output: PathBuf,
+        /// Only these types, e.g. jpg,png,mp4 or groups raw,photo,video,audio,office.
+        #[arg(long, value_delimiter = ',')]
+        types: Vec<String>,
+        /// Skip files smaller than this, e.g. 64K.
+        #[arg(long)]
+        min_size: Option<String>,
+        /// Skip files larger than this, e.g. 2G (each type also has its own limit).
+        #[arg(long)]
+        max_size: Option<String>,
+        /// Test every sector, even inside a FAT/exFAT cluster heap (slower; finds
+        /// files left by an earlier, differently formatted filesystem).
+        #[arg(long)]
+        every_sector: bool,
     },
 }
 
@@ -829,6 +848,50 @@ fn run(cli: &Cli, ctx: &Ctx) -> Result<ExitCode> {
                     )
                 },
             );
+        }
+        Cmd::Carve {
+            device,
+            output,
+            types,
+            min_size,
+            max_size,
+            every_sector,
+        } => {
+            let size = |s: &Option<String>| -> Result<Option<u64>> {
+                s.as_deref()
+                    .map(|v| parse_size(v).with_context(|| format!("bad size `{v}`")))
+                    .transpose()
+            };
+            let opts = carve::CarveOptions {
+                types: carve::parse_types(types)?,
+                min_size: size(min_size)?.unwrap_or(0),
+                max_size: size(max_size)?,
+                use_clusters: !*every_sector,
+            };
+            let d = device::resolve(device)?;
+            let mounts: Vec<String> = d
+                .mountpoints
+                .iter()
+                .chain(d.partitions.iter().flat_map(|p| p.mountpoints.iter()))
+                .cloned()
+                .collect();
+            carve::check_output_dir(Path::new(&d.path), output, &mounts)?;
+            // Image files go through the page cache; devices use O_DIRECT.
+            let t = Target::open_opts(&d.path, Access::Read, d.transport != Transport::File)?;
+            let r = carve::carve(&t, output, &opts, ctx)?;
+            let s = format!(
+                "{} file(s), {} recovered, {} unreadable",
+                r.files_recovered,
+                units::bytes(r.bytes_recovered),
+                units::bytes(r.unreadable_bytes)
+            );
+            let mut slim = r.clone();
+            slim.files.clear();
+            record(&d, "carve", s, &slim);
+            emit(json, &r, print_carve);
+            if r.unreadable_bytes > 0 {
+                return Ok(ExitCode::from(2));
+            }
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -1458,4 +1521,74 @@ fn print_format(r: &format::FormatReport) {
     kv("size", units::bytes(r.size));
     kv("label", &r.label);
     kv("took", duration(r.seconds));
+}
+
+fn print_carve(r: &carve::CarveReport) {
+    if r.files_recovered == 0 {
+        println!("{} no recoverable files found", warn("!"));
+    } else {
+        println!(
+            "{} recovered {} file(s), {} → {}",
+            ok("✔"),
+            r.files_recovered,
+            units::bytes(r.bytes_recovered),
+            r.output_dir
+        );
+    }
+    for (t, s) in &r.types {
+        kv(t, format!("{} file(s), {}", s.files, units::bytes(s.bytes)));
+    }
+    let partial = r.files.iter().filter(|f| !f.complete).count();
+    if partial > 0 {
+        kv(
+            "partial",
+            warn(&format!("{partial} file(s) cut short (end not found)")),
+        );
+    }
+    let damaged = r.files.iter().filter(|f| f.unreadable_bytes > 0).count();
+    if damaged > 0 {
+        kv(
+            "damaged",
+            warn(&format!(
+                "{damaged} file(s) contain unreadable sectors (zeroed)"
+            )),
+        );
+    }
+    for f in &r.filesystems {
+        kv(
+            "filesystem",
+            format!(
+                "{} at {:#x}, {} clusters",
+                f.kind,
+                f.start,
+                units::bytes(f.cluster)
+            ),
+        );
+    }
+    kv(
+        "unreadable",
+        if r.unreadable_bytes == 0 {
+            ok("none")
+        } else {
+            bad(&format!(
+                "{} in {} region(s)",
+                units::bytes(r.unreadable_bytes),
+                r.unreadable.len()
+            ))
+        },
+    );
+    kv(
+        "rejected hits",
+        format!("{} (invalid or truncated)", r.rejected),
+    );
+    if r.skipped > 0 {
+        kv("skipped", format!("{} (type/size filters)", r.skipped));
+    }
+    kv("took", duration(r.seconds));
+    if r.cancelled {
+        println!(
+            "{}",
+            warn("! stopped early; files recovered so far were kept")
+        );
+    }
 }

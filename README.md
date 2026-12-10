@@ -24,6 +24,7 @@ udt batch probe --all -x sdb     # every external drive at once (duplicator mode
 udt batch flash os.img sdc sdd   # same image to many drives, each verified
 udt history sde                  # past results for this exact drive
 udt report sde                   # standalone HTML report with charts + surface map
+udt carve sde ~/recovered        # recover deleted photos/videos/docs (read-only, PhotoRec-style)
 ```
 
 Drives can be addressed by name (`sde`), path, serial number or udt fingerprint.
