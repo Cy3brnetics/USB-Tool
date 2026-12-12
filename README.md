@@ -92,3 +92,16 @@ lines `{"phase":…,"total":…,"pos":…,"note":…}`, and a `cancel` line on s
 operation gracefully (same as Ctrl-C).
 
 See [ROADMAP.md](ROADMAP.md) for what's next (GUI, Windows/macOS, Windows-USB mode, SMART, …).
+
+## Support this project
+
+`udt` is free and built in spare time. If it helps you, you can chip in on [Ko-fi](https://ko-fi.com/gabemurk).
+
+Donations pay for:
+
+- test hardware: fake sticks, odd SD cards and USB enclosures with untested bridge chips
+- hosting and CI for Windows and macOS builds
+- AI tokens and credits for reviewing the code that can erase data
+- time to work on it
+
+Got a fake or strange drive to give? Open an issue to offer hardware. No hardware needed to help: attach the output of `udt info <dev> --json` and `udt report <dev>` to an issue.
